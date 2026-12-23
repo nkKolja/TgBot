@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tracing::warn;
+use teloxide::types::UserId;
+use tracing::{error, warn};
 
 use crate::helpers::host_matches;
 
@@ -82,6 +83,75 @@ impl Services {
     }
 }
 
+/// The private podcast feature. Only built when PODCAST_USERS names someone.
+#[derive(Clone, Debug)]
+pub struct PodcastConfig {
+    /// Who may use it, and the folder each person's episodes go to.
+    pub users: Vec<(UserId, PathBuf)>,
+    /// Public address of the feed server, without a trailing slash.
+    pub base_url: String,
+    pub port: u16,
+    /// Episodes older than this are deleted; `None` keeps them forever.
+    pub retention_days: Option<u32>,
+    /// Like DOWNLOAD_TIMEOUT_SECS, for one episode. Much longer, because that
+    /// limit exists to give up on files Telegram would refuse anyway.
+    pub download_timeout: Duration,
+}
+
+impl PodcastConfig {
+    fn from_env() -> Option<Self> {
+        let users = parse_podcast_users(&std::env::var("PODCAST_USERS").unwrap_or_default());
+        if users.is_empty() {
+            return None;
+        }
+        let raw_url = std::env::var("PODCAST_BASE_URL").unwrap_or_default();
+        let Some(base_url) = parse_base_url(&raw_url) else {
+            error!("PODCAST_USERS is set but PODCAST_BASE_URL is missing or not an http(s) URL: podcasts are off");
+            return None;
+        };
+        Some(Self {
+            users,
+            base_url,
+            port: env_parse("PODCAST_PORT").unwrap_or(8787),
+            retention_days: env_parse::<u32>("PODCAST_RETENTION_DAYS").filter(|d| *d > 0),
+            download_timeout: Duration::from_secs(
+                env_parse::<u64>("PODCAST_TIMEOUT_SECS").filter(|s| *s > 0).unwrap_or(1800),
+            ),
+        })
+    }
+}
+
+/// `<user id>:<absolute dir>[,<id>:<dir>...]`. Entries that make no sense are
+/// logged and skipped, so one typo does not take the feature away from everyone.
+fn parse_podcast_users(raw: &str) -> Vec<(UserId, PathBuf)> {
+    let mut users: Vec<(UserId, PathBuf)> = Vec::new();
+    for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let parsed = entry.split_once(':').and_then(|(id, dir)| {
+            let id = id.trim().parse::<u64>().ok().filter(|id| *id > 0)?;
+            let dir = PathBuf::from(dir.trim());
+            // The folder name becomes the feed title, so "/" will not do either.
+            (dir.is_absolute() && dir.file_name().is_some()).then_some((UserId(id), dir))
+        });
+        match parsed {
+            Some((id, _)) if users.iter().any(|(known, _)| *known == id) => {
+                warn!("PODCAST_USERS lists user {id} twice, ignoring \"{entry}\"");
+            }
+            Some(user) => users.push(user),
+            None => warn!("Ignoring malformed PODCAST_USERS entry \"{entry}\" (want <user id>:<absolute dir>)"),
+        }
+    }
+    users
+}
+
+fn parse_base_url(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    let usable = matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    usable.then(|| url.as_str().trim_end_matches('/').to_string())
+}
+
 pub struct Config {
     pub ytdlp_bin: PathBuf,
     pub ffmpeg_bin: PathBuf,
@@ -111,6 +181,8 @@ pub struct Config {
     /// Limits how many ffmpeg processes run at once. x264 already uses every
     /// core, so parallel encodes only make each one slower and risk timeouts.
     pub encode_slots: tokio::sync::Semaphore,
+    /// Private podcast feeds; `None` when the feature is off.
+    pub podcast: Option<PodcastConfig>,
 }
 
 fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
@@ -170,6 +242,7 @@ impl Config {
             encode_slots: tokio::sync::Semaphore::new(
                 env_parse::<usize>("MAX_CONCURRENT_ENCODES").filter(|n| *n > 0).unwrap_or(1),
             ),
+            podcast: PodcastConfig::from_env(),
         }
     }
 }
@@ -209,4 +282,42 @@ pub(crate) fn which(name: &str) -> PathBuf {
     }
 
     PathBuf::from(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(id: u64, dir: &str) -> (UserId, PathBuf) {
+        (UserId(id), PathBuf::from(dir))
+    }
+
+    #[test]
+    fn podcast_users_are_parsed() {
+        assert_eq!(
+            parse_podcast_users("123:/Volumes/LaCie/Podcasts/Kolja, 456 : /srv/My Podcasts/Milica ,"),
+            vec![user(123, "/Volumes/LaCie/Podcasts/Kolja"), user(456, "/srv/My Podcasts/Milica")]
+        );
+        // Only the first colon separates; the rest belongs to the path.
+        assert_eq!(parse_podcast_users("1:/a:b"), vec![user(1, "/a:b")]);
+        assert!(parse_podcast_users("").is_empty());
+        assert!(parse_podcast_users(" , ").is_empty());
+    }
+
+    #[test]
+    fn malformed_podcast_users_are_skipped() {
+        assert_eq!(
+            parse_podcast_users("nope,abc:/a,12,13:,14:relative/dir,0:/zero,-5:/neg,15:/,7:/ok,7:/again"),
+            vec![user(7, "/ok")]
+        );
+    }
+
+    #[test]
+    fn podcast_base_url_is_checked_and_trimmed() {
+        assert_eq!(parse_base_url("https://mac.tail1.ts.net/").as_deref(), Some("https://mac.tail1.ts.net"));
+        assert_eq!(parse_base_url("https://example.com/pod/").as_deref(), Some("https://example.com/pod"));
+        assert_eq!(parse_base_url(""), None);
+        assert_eq!(parse_base_url("mac.tail1.ts.net"), None);
+        assert_eq!(parse_base_url("ftp://example.com"), None);
+    }
 }
