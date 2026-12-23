@@ -312,6 +312,98 @@ Use a throwaway Instagram account if you can. Pulling media through a session
 automatically is the kind of traffic Meta flags, and a disabled account is
 easier to shrug off when it is not your real one.
 
+## Podcast feed
+
+Optional, and off by default. People you list can turn a link into an episode of
+their own private podcast: the bot downloads the audio at full quality, tags it,
+saves it in that person's folder and adds it to their RSS feed, which any normal
+podcast app can follow. Nobody else sees that the feature exists.
+
+### 1. Configure
+
+```
+PODCAST_USERS=123456789:/Volumes/LaCie/Podcasts/Kolja,987654321:/Volumes/LaCie/Podcasts/Milica
+PODCAST_BASE_URL=https://your-mac.your-tailnet.ts.net
+```
+
+- To find a **Telegram user id**, send any message to
+  [@userinfobot](https://t.me/userinfobot).
+- Folders must be absolute paths without commas. Missing ones are created.
+  The folder name becomes the feed title ("Kolja Inbox").
+- `PODCAST_PORT` (8787), `PODCAST_RETENTION_DAYS` (0 = keep forever) and
+  `PODCAST_TIMEOUT_SECS` (1800) are optional.
+
+If a folder is on an external disk and the bot runs as a background service,
+macOS has to allow it access to removable volumes (**System Settings → Privacy &
+Security → Files and Folders**, or **Full Disk Access**). It may ask again after
+a rebuild.
+
+### 2. Make the feed reachable
+
+The feed server only listens on `127.0.0.1`. [Tailscale Funnel](https://tailscale.com/kb/1223/funnel)
+puts it on the internet with HTTPS, which podcast apps need because many of them
+fetch feeds from their own servers.
+
+1. In the [Tailscale admin console](https://login.tailscale.com/admin), enable
+   **MagicDNS** and **HTTPS Certificates** under DNS, and allow Funnel for this
+   Mac with the `funnel` node attribute under Access Controls. If Funnel is not
+   allowed yet, the command below prints a link that does it for you.
+2. On the Mac:
+
+   ```bash
+   tailscale funnel --bg 8787
+   ```
+
+3. `tailscale funnel status` shows the public address. Put it in
+   `PODCAST_BASE_URL` and restart the bot.
+
+Each feed's address contains a random 256-bit secret, and everything else gets
+a 404. Anyone who has the address can listen, so do not share it. To replace a
+leaked one, delete `.feed-secret` in the folder, restart the bot, and subscribe
+again.
+
+### 3. Subscribe
+
+Send the bot `/feed` and add the address it replies with:
+
+- **Overcast**: + → *Add URL*
+- **Pocket Casts**: paste the address into the search field in *Discover*
+- **Apple Podcasts**: Library → ⋯ → *Follow a Show by URL*
+
+### Using it
+
+For podcast users, in a private chat with the bot:
+
+- A link brings up buttons: video, audio or podcast.
+- `/podcast` sends every following link straight to the feed. `/video` and
+  `/audio` switch to those modes, and `/start` brings the buttons back.
+- `/feed` shows the feed address, `/remove` deletes one of the 10 newest episodes.
+
+The bot reacts to the link with 👀 while it works and 👎 if it fails (Telegram
+does not let bots react with ⏳ or ❌). When the episode is ready, the link is
+deleted and a confirmation takes its place. Several links are handled one after
+another. A link to a playlist adds its first video only. In groups the bot
+behaves for podcast users as it does for everyone.
+
+AAC audio is kept as it is; other formats are encoded once, at up to 160 kbps.
+Files are never shrunk or split. Do not edit `episodes.json`, `feed.xml` or
+`.feed-secret` while the bot is running.
+
+After you take someone out of `PODCAST_USERS`, their Telegram menu may still list
+the podcast commands, which then do nothing.
+
+### Plex
+
+The folders hold ordinary tagged `.m4a` files with covers and chapters, and only
+finished files ever appear in them.
+
+1. Add **each person's folder as its own library** (type *Music*), not the parent
+   folder.
+2. In the library's advanced settings, turn on *Prefer local metadata*, so Plex
+   uses the embedded tags.
+3. Under **Settings → Users & Sharing**, choose for each user which libraries
+   they can see, so everyone only gets their own.
+
 ## Bot usage
 
 - `/start` — start the bot
@@ -343,4 +435,9 @@ In groups, the bot only responds to supported links and stays silent on errors. 
 | `TELEGRAM_API_URL` | *(unset)* | Self-hosted Bot API server URL. |
 | `*_COOKIES`, `COOKIES_FILE`, `COOKIES_FROM_BROWSER`, `COOKIES_AUTO` | see above | Cookie handling for login-gated posts. |
 | `LONG_VIDEO_SECS` | `300` | Videos longer than this (in seconds) trigger an audio/video choice prompt |
+| `PODCAST_USERS` | *(unset)* | Podcast users and their folders, `<user id>:<absolute dir>[,…]`. Unset turns the feature off. See [Podcast feed](#podcast-feed). |
+| `PODCAST_BASE_URL` | *required with `PODCAST_USERS`* | Public address of the feeds. |
+| `PODCAST_PORT` | `8787` | Port of the feed server on `127.0.0.1`. |
+| `PODCAST_RETENTION_DAYS` | `0` | Delete episodes older than this many days, checked hourly. `0` keeps them forever. |
+| `PODCAST_TIMEOUT_SECS` | `1800` | Max seconds for downloading one episode. |
 | `RUST_LOG` | `tgbot=info` | Log level filter |
