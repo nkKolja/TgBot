@@ -9,6 +9,7 @@ use std::time::Duration;
 use teloxide::types::UserId;
 use tracing::{error, info};
 
+pub mod bot;
 mod feed;
 mod pipeline;
 mod server;

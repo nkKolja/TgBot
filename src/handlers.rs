@@ -11,15 +11,17 @@ use crate::helpers::{
     capitalize_first, extract_supported_url, get_video_duration, is_instagram_post,
     random_greeting, supported_url, user_facing_error,
 };
+use crate::podcast::bot::LinkAction;
+use crate::podcast::{self, Podcasts};
 use crate::types::{Cmd, Mode, Pending, PendingDownloads, UserModes, PENDING_TTL};
 
-fn sender_id(msg: &Message) -> UserId {
+pub(crate) fn sender_id(msg: &Message) -> UserId {
     msg.from.as_ref().map(|u| u.id).unwrap_or(UserId(0))
 }
 
 /// The first supported link in a message: in its text or caption, or hidden
 /// behind a text link ("[watch this](https://youtu.be/...)").
-fn find_link(msg: &Message) -> Option<String> {
+pub(crate) fn find_link(msg: &Message) -> Option<String> {
     let text = msg.text().or_else(|| msg.caption()).unwrap_or("");
     if let Some(url) = extract_supported_url(text) {
         return Some(url);
@@ -39,10 +41,16 @@ pub async fn handle_command(
     msg: Message,
     cmd: Cmd,
     modes: UserModes,
+    podcasts: Arc<Podcasts>,
 ) -> ResponseResult<()> {
     let uid = sender_id(&msg);
 
     match cmd {
+        Cmd::Start if podcast::bot::allowed(&msg, &podcasts) => {
+            // No mode at all, which is what brings the buttons back.
+            modes.remove(&uid);
+            podcast::bot::welcome(&bot, msg.chat.id).await?;
+        }
         Cmd::Start => {
             modes.insert(uid, Mode::Video);
             bot.send_message(
@@ -75,6 +83,7 @@ pub async fn handle_message(
     msg: Message,
     modes: UserModes,
     pending: PendingDownloads,
+    podcasts: Arc<Podcasts>,
     config: Arc<Config>,
 ) -> ResponseResult<()> {
     let is_private = msg.chat.is_private();
@@ -95,21 +104,42 @@ pub async fn handle_message(
     };
 
     let uid = sender_id(&msg);
-    let mode = modes.get(&uid).map(|m| *m).unwrap_or_default();
+    let sticky = modes.get(&uid).map(|m| *m);
+    let mode = match podcast::bot::link_action(podcast::bot::allowed(&msg, &podcasts), sticky) {
+        LinkAction::Send(mode) => mode,
+        LinkAction::Offer => return podcast::bot::offer(&bot, &msg).await,
+        LinkAction::Podcast => {
+            podcast::bot::spawn_job(&bot, &msg, uid, url, &podcasts, &config);
+            return Ok(());
+        }
+    };
     info!("Valid URL detected: mode={mode:?}, url={url}");
+    send_link(&bot, &msg, uid, &url, mode, &pending, &config).await
+}
 
+/// Download a link and send it to the chat of `msg` as video or audio, asking
+/// first when the video is long.
+pub(crate) async fn send_link(
+    bot: &Bot,
+    msg: &Message,
+    uid: UserId,
+    url: &str,
+    mode: Mode,
+    pending: &PendingDownloads,
+    config: &Config,
+) -> ResponseResult<()> {
     // Long videos: offer audio instead before spending time on a big download.
     // Instagram posts skip this: they are mostly photos, and asking yt-dlp for
     // the length of a photo post only wastes a request.
-    if matches!(mode, Mode::Video) && !is_instagram_post(&url) {
-        if let Some(duration) = get_video_duration(&url, &config).await {
+    if !matches!(mode, Mode::Audio) && !is_instagram_post(url) {
+        if let Some(duration) = get_video_duration(url, config).await {
             if duration > config.long_video_secs {
                 let mins = (duration / 60.0).ceil() as u64;
                 // Drop prompts nobody answered so the map cannot grow forever.
                 pending.retain(|_, p| p.created.elapsed() < PENDING_TTL);
                 pending.insert(
                     (msg.chat.id, uid),
-                    Pending { url: url.clone(), created: Instant::now() },
+                    Pending { url: url.to_string(), created: Instant::now() },
                 );
 
                 let keyboard = InlineKeyboardMarkup::new(vec![vec![
@@ -133,13 +163,14 @@ pub async fn handle_message(
     }
 
     let result = match mode {
-        Mode::Video => download_and_send_video(&bot, &msg, &url, &config).await,
-        Mode::Audio => download_and_send_audio(&bot, &msg, &url, &config).await,
+        Mode::Audio => download_and_send_audio(bot, msg, url, config).await,
+        // Podcast links never get here; see podcast::bot::link_action.
+        Mode::Video | Mode::Podcast => download_and_send_video(bot, msg, url, config).await,
     };
 
     if let Err(e) = result {
         error!("Error processing {url}: {e}");
-        if is_private {
+        if msg.chat.is_private() {
             bot.send_message(msg.chat.id, user_facing_error(&e.to_string()))
                 .await?;
         }
