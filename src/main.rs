@@ -10,6 +10,7 @@ mod download;
 mod gallery;
 mod handlers;
 mod helpers;
+mod podcast;
 mod service;
 mod types;
 
