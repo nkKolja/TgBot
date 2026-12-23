@@ -268,9 +268,8 @@ async fn send_audio_file(
 
 // --- Shrinking ---------------------------------------------------------------
 
-/// Build an output path in `dir` named after the title, so desktop Telegram
-/// shows something meaningful instead of `shrunk.m4a`.
-fn titled_path(dir: &Path, title: &str, fallback: &str, ext: &str) -> PathBuf {
+/// The title as a file name stem: no path separators, and not too long.
+pub(crate) fn safe_stem(title: &str, fallback: &str) -> String {
     let safe: String = title
         .chars()
         .map(|c| if c == '/' || c == '\\' || c == ':' { '_' } else { c })
@@ -278,8 +277,13 @@ fn titled_path(dir: &Path, title: &str, fallback: &str, ext: &str) -> PathBuf {
     let stem = if safe.trim().is_empty() { fallback } else { safe.trim() };
     // Filesystems cap names at 255 bytes; Cyrillic titles hit that sooner than
     // the character count suggests.
-    let stem: String = stem.chars().take(120).collect();
-    dir.join(format!("{stem}.{ext}"))
+    stem.chars().take(120).collect()
+}
+
+/// Build an output path in `dir` named after the title, so desktop Telegram
+/// shows something meaningful instead of `shrunk.m4a`.
+fn titled_path(dir: &Path, title: &str, fallback: &str, ext: &str) -> PathBuf {
+    dir.join(format!("{}.{ext}", safe_stem(title, fallback)))
 }
 
 /// Audio quieter than this gets the loudness fallback. Normal streaming audio
@@ -290,9 +294,14 @@ const TARGET_LUFS: f64 = -16.0;
 
 /// YouTube's "stable volume" (DRC) audio streams, which yt-dlp names
 /// `<itag>-drc`. They are compressed and much louder than the original track.
-fn drc_audio_format(budget_mb: u64) -> String {
+/// `budget_mb` is the largest file wanted, if there is a limit.
+fn drc_audio_format(budget_mb: Option<u64>) -> String {
     let mut alts = Vec::new();
     for base in ["ba[format_id$=-drc][language_preference>=10]", "ba[format_id$=-drc]"] {
+        let Some(budget_mb) = budget_mb else {
+            alts.push(format!("{base}[ext=m4a]"));
+            continue;
+        };
         for size in ["filesize", "filesize_approx"] {
             alts.push(format!("{base}[ext=m4a][{size}<{budget_mb}M]"));
         }
@@ -308,7 +317,7 @@ fn is_youtube(url: &str) -> bool {
 
 /// macOS ffmpeg builds usually include Apple's AudioToolbox AAC encoder, which
 /// is several times faster than ffmpeg's own on an old CPU. Checked once.
-fn aac_encoder(config: &Config) -> &'static str {
+pub(crate) fn aac_encoder(config: &Config) -> &'static str {
     static ENCODER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
     ENCODER.get_or_init(|| {
         let has_at = std::process::Command::new(&config.ffmpeg_bin)
@@ -361,7 +370,7 @@ async fn sample_loudness(src: &Path, config: &Config) -> Option<f64> {
 }
 
 /// Gain plus a peak limiter at about -1.5 dBFS so the boost does not clip.
-fn boost_filter(gain_db: f64) -> String {
+pub(crate) fn boost_filter(gain_db: f64) -> String {
     format!("volume={gain_db:.2}dB,alimiter=limit=0.84:level=false")
 }
 
@@ -595,7 +604,7 @@ pub(crate) fn cookie_retry_browser(
     browser
 }
 
-async fn run_ytdlp(
+pub(crate) async fn run_ytdlp(
     args: &[&str],
     url: &str,
     config: &Config,
@@ -944,7 +953,9 @@ async fn audio_via_ytdlp(
         }
     };
 
-    let (audio, boost_db) = quiet_fallback(named_path, url, title, tmp.path(), config, deadline).await;
+    let budget_mb = Some(human_mb(upload_budget(config)));
+    let (audio, boost_db) =
+        quiet_fallback(named_path, url, title, tmp.path(), budget_mb, config, deadline).await;
     deliver_audio(bot, target, &audio, title, tmp.path(), boost_db, config).await?;
     info!("Sent audio: {url}");
     Ok(())
@@ -952,12 +963,14 @@ async fn audio_via_ytdlp(
 
 /// Only for audio well below normal level. On YouTube, first fetch the louder
 /// DRC stream (a second quick download, no encoding). If there is none that
-/// fits, or the audio is still quiet, return the gain the encode should apply.
-async fn quiet_fallback(
+/// fits `budget_mb`, or the audio is still quiet, return the gain the encode
+/// should apply.
+pub(crate) async fn quiet_fallback(
     path: PathBuf,
     url: &str,
     title: &str,
     dir: &Path,
+    budget_mb: Option<u64>,
     config: &Config,
     deadline: Deadline,
 ) -> (PathBuf, Option<f64>) {
@@ -971,7 +984,7 @@ async fn quiet_fallback(
 
     let (mut path, mut lufs) = (path, lufs);
     if is_youtube(url) {
-        if let Some(drc) = download_drc(url, title, dir, config, deadline).await {
+        if let Some(drc) = download_drc(url, title, dir, budget_mb, config, deadline).await {
             match sample_loudness(&drc, config).await {
                 Some(l) => {
                     info!("Using YouTube DRC audio ({l:.1} LUFS)");
@@ -993,13 +1006,14 @@ async fn download_drc(
     url: &str,
     title: &str,
     dir: &Path,
+    budget_mb: Option<u64>,
     config: &Config,
     deadline: Deadline,
 ) -> Option<PathBuf> {
     let drc_dir = dir.join("drc");
     std::fs::create_dir_all(&drc_dir).ok()?;
     let out = drc_dir.join("audio.%(ext)s").to_string_lossy().to_string();
-    let format = drc_audio_format(upload_budget(config) / (1024 * 1024));
+    let format = drc_audio_format(budget_mb);
     info!("Downloading YouTube DRC audio");
     if let Err(e) = run_ytdlp(
         &["-f", &format, "-o", &out, "--no-warnings", "--no-progress"],
@@ -1210,3 +1224,23 @@ mod conversion {
     }
 }
 
+
+#[cfg(test)]
+mod drc_format {
+    use super::*;
+
+    #[test]
+    fn size_filter_is_only_there_with_a_budget() {
+        assert_eq!(
+            drc_audio_format(Some(49)),
+            "ba[format_id$=-drc][language_preference>=10][ext=m4a][filesize<49M]/\
+             ba[format_id$=-drc][language_preference>=10][ext=m4a][filesize_approx<49M]/\
+             ba[format_id$=-drc][ext=m4a][filesize<49M]/\
+             ba[format_id$=-drc][ext=m4a][filesize_approx<49M]"
+        );
+        assert_eq!(
+            drc_audio_format(None),
+            "ba[format_id$=-drc][language_preference>=10][ext=m4a]/ba[format_id$=-drc][ext=m4a]"
+        );
+    }
+}
