@@ -5,11 +5,13 @@ use dashmap::DashMap;
 use teloxide::types::{ChatId, Message, MessageId, UserId};
 use teloxide::utils::command::BotCommands;
 
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub enum Mode {
     #[default]
     Video,
     Audio,
+    /// Straight to the sender's podcast feed. Only podcast users can set it.
+    Podcast,
 }
 
 pub type UserModes = Arc<DashMap<UserId, Mode>>;
@@ -42,6 +44,19 @@ pub enum Cmd {
     Video,
     #[command(description = "Преузми линк као аудио")]
     Audio,
+}
+
+/// Commands for podcast users only. Everyone else's `/podcast` is an unknown
+/// command like any other.
+#[derive(BotCommands, Clone)]
+#[command(rename_rule = "lowercase")]
+pub enum PodcastCmd {
+    #[command(description = "Шаљи линкове у подкаст")]
+    Podcast,
+    #[command(description = "Линк твог подкаст фида")]
+    Feed,
+    #[command(description = "Обриши епизоду")]
+    Remove,
 }
 
 /// Where a reply goes: the chat, and in groups the message being answered.

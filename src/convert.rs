@@ -155,7 +155,7 @@ pub async fn convert_upload(
         return Err(too_big(upload.size, config.max_download_bytes).into());
     }
     let action = match mode {
-        Mode::Video => ChatAction::UploadVideo,
+        Mode::Video | Mode::Podcast => ChatAction::UploadVideo,
         Mode::Audio => ChatAction::UploadVoice,
     };
     let _status = show_chat_action(bot, target.chat, action);

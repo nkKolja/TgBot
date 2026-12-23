@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dashmap::DashMap;
+use teloxide::dispatching::UpdateHandler;
 use teloxide::prelude::*;
 use teloxide::update_listeners;
 use teloxide::utils::command::BotCommands;
@@ -13,11 +14,45 @@ mod download;
 mod gallery;
 mod handlers;
 mod helpers;
+mod podcast;
 mod service;
 mod types;
 
 use config::Config;
-use types::{Cmd, PendingDownloads, UserModes};
+use podcast::Podcasts;
+use types::{Cmd, PendingDownloads, PodcastCmd, UserModes};
+
+/// Which handler gets which update. The podcast branches come first and only
+/// match for podcast users; everyone else falls through to the rest.
+pub(crate) fn schema() -> UpdateHandler<teloxide::RequestError> {
+    dptree::entry()
+        .branch(
+            Update::filter_message()
+                .branch(
+                    dptree::filter(|msg: Message, podcasts: Arc<Podcasts>| {
+                        podcast::bot::allowed(&msg, &podcasts)
+                    })
+                    .filter_command::<PodcastCmd>()
+                    .endpoint(podcast::bot::handle_command),
+                )
+                .branch(
+                    dptree::entry()
+                        .filter_command::<Cmd>()
+                        .endpoint(handlers::handle_command),
+                )
+                .branch(dptree::entry().endpoint(handlers::handle_message)),
+        )
+        .branch(
+            Update::filter_callback_query()
+                .branch(
+                    dptree::filter(|q: CallbackQuery, podcasts: Arc<Podcasts>| {
+                        podcast::bot::callback_allowed(&q, &podcasts)
+                    })
+                    .endpoint(podcast::bot::handle_callback),
+                )
+                .endpoint(handlers::handle_callback),
+        )
+}
 
 #[tokio::main]
 async fn main() {
@@ -81,27 +116,18 @@ async fn main() {
         error!("Failed to set bot commands: {e}");
     }
 
+    let podcasts = Arc::new(Podcasts::new(config.podcast.as_ref()));
+    if let Some(podcast_config) = &config.podcast {
+        podcast::start(&podcasts, podcast_config).await;
+        podcast::bot::register_commands(&bot, &podcasts).await;
+    }
+
     let modes: UserModes = Arc::new(DashMap::new());
     let pending: PendingDownloads = Arc::new(DashMap::new());
 
-    let handler = dptree::entry()
-        .branch(
-            Update::filter_message()
-                .branch(
-                    dptree::entry()
-                        .filter_command::<Cmd>()
-                        .endpoint(handlers::handle_command),
-                )
-                .branch(dptree::entry().endpoint(handlers::handle_message)),
-        )
-        .branch(
-            Update::filter_callback_query()
-                .endpoint(handlers::handle_callback),
-        );
-
     let listener = update_listeners::polling_default(polling_bot).await;
-    Dispatcher::builder(bot, handler)
-        .dependencies(dptree::deps![modes, pending, config])
+    Dispatcher::builder(bot, schema())
+        .dependencies(dptree::deps![modes, pending, podcasts, config])
         // Edits, joins and the like: with Group Privacy off there is one for
         // every edited message in every group.
         .default_handler(|upd| async move {

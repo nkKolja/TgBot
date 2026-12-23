@@ -14,9 +14,11 @@ use crate::helpers::{
     capitalize_first, extract_supported_url, get_video_duration, is_audio_site, prefers_gallery,
     random_greeting, supported_url, user_facing_error,
 };
+use crate::podcast::bot::LinkAction;
+use crate::podcast::{self, Podcasts};
 use crate::types::{Cmd, Mode, Pending, PendingDownloads, Target, UserModes, PENDING_TTL};
 
-fn sender_id(msg: &Message) -> UserId {
+pub(crate) fn sender_id(msg: &Message) -> UserId {
     msg.from.as_ref().map(|u| u.id).unwrap_or(UserId(0))
 }
 
@@ -32,7 +34,7 @@ fn known_sender(msg: &Message) -> Option<UserId> {
 
 /// The first supported link in a message: in its text or caption, or hidden
 /// behind a text link ("[watch this](https://youtu.be/...)").
-fn find_link(msg: &Message) -> Option<String> {
+pub(crate) fn find_link(msg: &Message) -> Option<String> {
     let text = msg.text().or_else(|| msg.caption()).unwrap_or("");
     if let Some(url) = extract_supported_url(text) {
         return Some(url);
@@ -58,7 +60,7 @@ fn has_any_link(msg: &Message) -> bool {
 
 /// What to do about a video longer than LONG_VIDEO_SECS.
 #[derive(Clone, Copy)]
-enum LongVideo {
+pub(crate) enum LongVideo {
     /// Offer audio first.
     Ask,
     /// The user asked for video outright (`/video <link>`).
@@ -71,11 +73,17 @@ pub async fn handle_command(
     cmd: Cmd,
     modes: UserModes,
     pending: PendingDownloads,
+    podcasts: Arc<Podcasts>,
     config: Arc<Config>,
 ) -> ResponseResult<()> {
     let uid = sender_id(&msg);
 
     match cmd {
+        Cmd::Start if podcast::bot::allowed(&msg, &podcasts) => {
+            // No mode at all, which is what brings the buttons back.
+            modes.remove(&uid);
+            podcast::bot::welcome(&bot, msg.chat.id).await?;
+        }
         Cmd::Start => {
             modes.insert(uid, Mode::Video);
             bot.send_message(
@@ -102,7 +110,7 @@ pub async fn handle_command(
             }
             modes.insert(uid, mode);
             let reply = match mode {
-                Mode::Video => "Мод је подешен на видео. Сад само пошаљи линк.",
+                Mode::Video | Mode::Podcast => "Мод је подешен на видео. Сад само пошаљи линк.",
                 Mode::Audio => "Мод је подешен на аудио. Сад само пошаљи линк.",
             };
             bot.send_message(msg.chat.id, reply).await?;
@@ -116,19 +124,31 @@ pub async fn handle_message(
     msg: Message,
     modes: UserModes,
     pending: PendingDownloads,
+    podcasts: Arc<Podcasts>,
     config: Arc<Config>,
 ) -> ResponseResult<()> {
     let is_private = msg.chat.is_private();
-    let mode = modes.get(&sender_id(&msg)).map(|m| *m).unwrap_or_default();
+    let uid = sender_id(&msg);
+    let sticky = modes.get(&uid).map(|m| *m);
 
     // A link wins over an attached video: a forwarded post often carries
     // both, and the link is the reason it was sent.
     if let Some(url) = find_link(&msg) {
+        let mode = match podcast::bot::link_action(podcast::bot::allowed(&msg, &podcasts), sticky) {
+            LinkAction::Send(mode) => mode,
+            LinkAction::Offer => return podcast::bot::offer(&bot, &msg).await,
+            LinkAction::Podcast => {
+                podcast::bot::spawn_job(&bot, &msg, uid, url, &podcasts, &config);
+                return Ok(());
+            }
+        };
         return process_link(&bot, &msg, url, mode, LongVideo::Ask, &pending, &config).await;
     }
 
     // A video file: converting it is the request; there is no command for it.
     if let Some(upload) = Upload::from_message(&msg).filter(|u| u.wanted(is_private)) {
+        // Only links become episodes; in podcast mode a file comes back as video.
+        let mode = sticky.filter(|m| *m != Mode::Podcast).unwrap_or_default();
         return convert(&bot, &msg, &upload, mode, &config).await;
     }
 
@@ -176,7 +196,7 @@ async fn convert(
 
 /// Download one link and send what it holds, or first ask about audio when
 /// the video is long.
-async fn process_link(
+pub(crate) async fn process_link(
     bot: &Bot,
     msg: &Message,
     url: String,
@@ -203,7 +223,8 @@ async fn process_link(
     }
 
     let result = match mode {
-        Mode::Video => download_and_send_video(bot, target, &url, config).await,
+        // Podcast links never get here; see podcast::bot::link_action.
+        Mode::Video | Mode::Podcast => download_and_send_video(bot, target, &url, config).await,
         Mode::Audio => download_and_send_audio(bot, target, &url, config).await,
     };
 
@@ -300,13 +321,13 @@ pub async fn handle_callback(
     // The question turns into a status line, which also takes the buttons away.
     let status = match mode {
         Mode::Audio => "Преузимам као аудио...",
-        Mode::Video => "Преузимам као видео...",
+        Mode::Video | Mode::Podcast => "Преузимам као видео...",
     };
     let _ = bot.edit_message_text(key.0, key.1, status).await;
 
     let result = match mode {
         Mode::Audio => download_and_send_audio(&bot, job.target, &job.url, &config).await,
-        Mode::Video => download_and_send_video(&bot, job.target, &job.url, &config).await,
+        Mode::Video | Mode::Podcast => download_and_send_video(&bot, job.target, &job.url, &config).await,
     };
 
     if let Err(e) = result {
