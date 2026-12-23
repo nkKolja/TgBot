@@ -17,7 +17,7 @@ use super::pipeline::{make_episode, Outcome};
 use super::store::Folder;
 use super::Podcasts;
 use crate::config::Config;
-use crate::handlers::{find_link, send_link, sender_id};
+use crate::handlers::{find_link, process_link, sender_id, LongVideo};
 use crate::helpers::user_facing_error;
 use crate::types::{Cmd, Mode, PendingDownloads, PodcastCmd, UserModes};
 
@@ -238,7 +238,7 @@ pub async fn handle_callback(
         }
         _ => return Ok(()),
     };
-    send_link(&bot, buttons, uid, &url, mode, &pending, &config).await
+    process_link(&bot, link_msg, url, mode, LongVideo::Ask, &pending, &config).await
 }
 
 /// Make an episode in the background, so a long download does not hold up the
@@ -366,7 +366,11 @@ mod tests {
                             } else {
                                 json!(true)
                             };
-                            calls.lock().unwrap().push((method, body));
+                            // "Sending video…" comes from a side task, so whether it
+                            // gets out before a download fails is down to timing.
+                            if method != "SendChatAction" {
+                                calls.lock().unwrap().push((method, body));
+                            }
                             axum::Json(json!({"ok": true, "result": result}))
                         },
                     ),
@@ -439,7 +443,7 @@ mod tests {
             msg["chat"] = json!({"id": -100, "type": chat, "title": "g"});
         }
         if text.starts_with('/') {
-            msg["entities"] = json!([{"type": "bot_command", "offset": 0, "length": text.len()}]);
+            msg["entities"] = json!([{"type": "bot_command", "offset": 0, "length": text.split(' ').next().unwrap().len()}]);
         }
         msg
     }
@@ -458,7 +462,12 @@ mod tests {
         let shape = |calls: &[(String, Value)]| -> Vec<(String, bool)> {
             calls.iter().map(|(m, b)| (m.clone(), b.get("reply_markup").is_some())).collect()
         };
-        for text in ["/start", "/podcast", "/feed", "/remove", "/nonsense", "hello", LINK, "/video", LINK, "/audio", LINK] {
+        let audio_link = format!("/audio {LINK}");
+        let podcast_link = format!("/podcast {LINK}");
+        for text in [
+            "/start", "/podcast", "/feed", "/remove", "/nonsense", "hello", LINK, "/video", LINK,
+            "/audio", LINK, &audio_link, &podcast_link, "https://example.com/x",
+        ] {
             let calls = with.text(STRANGER, text).await;
             assert!(!mentions_podcasts(&calls), "{text}: {calls:?}");
             assert!(!format!("{calls:?}").contains("inline_keyboard"), "{text}: {calls:?}");
@@ -480,8 +489,11 @@ mod tests {
         let remove = format!("{REMOVE}{}", episode("a", 0).added_at.timestamp_millis());
 
         let chat = Chat::new(podcasts).await;
+        // Answered like any button the bot does not know: without a word.
+        let unknown = chat.tap(STRANGER, "nonsense").await;
+        assert_eq!(unknown, vec![("AnswerCallbackQuery".to_string(), json!({"callback_query_id": "1"}))]);
         for data in [PICK_PODCAST, PICK_VIDEO, PICK_AUDIO, &remove] {
-            assert_eq!(chat.tap(STRANGER, data).await, vec![], "{data}");
+            assert_eq!(chat.tap(STRANGER, data).await, unknown, "{data}");
         }
         assert_eq!(folder.episodes().unwrap().len(), 1);
 
@@ -510,6 +522,30 @@ mod tests {
         assert!(!format!("{:?}", chat.text(MEMBER, LINK).await).contains("inline_keyboard"));
         chat.text(MEMBER, "/start").await;
         assert!(format!("{:?}", chat.text(MEMBER, LINK).await).contains("inline_keyboard"));
+    }
+
+    #[tokio::test]
+    async fn members_can_still_ask_for_one_link_or_send_a_file() {
+        let dir = TempDir::new().unwrap();
+        let chat = Chat::new(podcasts(dir.path(), &[(MEMBER, "Kolja")])).await;
+        chat.text(MEMBER, "/podcast").await;
+
+        // "/audio <link>" fetches that link and leaves the mode alone.
+        let calls = chat.text(MEMBER, &format!("/audio {LINK}")).await;
+        assert!(calls.iter().any(|(m, _)| m == "SendMessage"), "{calls:?}");
+        assert!(!format!("{calls:?}").contains("inline_keyboard"), "{calls:?}");
+        assert_eq!(*chat.modes.get(&UserId(MEMBER)).unwrap(), Mode::Podcast);
+
+        // A video file goes to the converter, not to the feed.
+        let mut file = message(MEMBER, "private", "");
+        file.as_object_mut().unwrap().remove("text");
+        file["document"] = json!({
+            "file_id": "f", "file_unique_id": "u", "file_size": 1000,
+            "file_name": "clip.webm", "mime_type": "video/webm",
+        });
+        let calls = chat.update(json!({"update_id": 1, "message": file})).await;
+        assert!(calls.iter().any(|(m, _)| m == "GetFile"), "{calls:?}");
+        assert!(!mentions_podcasts(&calls), "{calls:?}");
     }
 
     #[tokio::test]

@@ -26,9 +26,6 @@ const PODCAST_FORMAT: &str = concat!(
     "ba/best"
 );
 
-/// A link means one episode, even when it also names a playlist.
-const ONE_ITEM: [&str; 3] = ["--no-playlist", "--playlist-items", "1"];
-
 const DESCRIPTION_CHARS: usize = 4000;
 
 pub enum Outcome {
@@ -136,11 +133,10 @@ pub async fn make_episode(
 /// Ask yt-dlp what the link is, without downloading it.
 async fn identify(url: &str, dir: &Path, config: &Config, deadline: Deadline) -> Result<Info, BoxError> {
     let out = dir.join("identify.json").to_string_lossy().into_owned();
-    let mut args = vec![
+    let args = [
         "--skip-download", "--no-warnings", "--no-progress",
         "--print-to-file", "%(.{id,extractor,live_status})j", &out,
     ];
-    args.extend(ONE_ITEM);
     run_ytdlp(&args, url, config, deadline).await?;
     let raw = std::fs::read(&out).map_err(|_| "На овом линку нема ничега за преузимање.")?;
     Ok(serde_json::from_slice(&raw)?)
@@ -170,7 +166,6 @@ async fn download(
     if !ffmpeg_dir.is_empty() {
         args.extend(["--ffmpeg-location", &ffmpeg_dir]);
     }
-    args.extend(ONE_ITEM);
     info!("Downloading podcast episode: {url}");
     run_ytdlp(&args, url, config, deadline).await?;
 
