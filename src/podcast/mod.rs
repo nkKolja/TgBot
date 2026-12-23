@@ -10,6 +10,7 @@ use teloxide::types::UserId;
 use tracing::{error, info};
 
 mod feed;
+mod pipeline;
 mod server;
 mod store;
 
