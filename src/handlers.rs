@@ -202,7 +202,15 @@ pub async fn handle_message(
     if let Some(url) = find_link(&msg) {
         let mode = match podcast::bot::link_action(podcast::bot::allowed(&msg, &podcasts), sticky) {
             LinkAction::Send(mode) => mode,
-            LinkAction::Offer => return podcast::bot::offer(&bot, &msg, &url).await,
+            LinkAction::Offer => {
+                let link = shrink_link(&bot, &msg, &url).await;
+                if is_long(&url, &config).await {
+                    return podcast::bot::offer(&bot, &msg, link, &url).await;
+                }
+                // Short, so not worth a question: video, as for everyone.
+                let mode = Mode::default();
+                return process_link(&bot, &msg, url, mode, LongVideo::Download, &pending, &config).await;
+            }
             LinkAction::Podcast => {
                 let link = shrink_link(&bot, &msg, &url).await;
                 podcast::bot::spawn_job(&bot, (msg.chat.id, link), uid, url, &podcasts, &config);
@@ -235,6 +243,13 @@ pub async fn handle_message(
         bot.send_message(msg.chat.id, reply).await?;
     }
     Ok(())
+}
+
+/// Whether a link is to something longer than LONG_VIDEO_SECS. What cannot be
+/// measured, such as a photo post, counts as short.
+async fn is_long(url: &str, config: &Config) -> bool {
+    !prefers_gallery(url)
+        && get_video_duration(url, config).await.is_some_and(|secs| secs > config.long_video_secs)
 }
 
 /// Convert a video someone sent and send it back (or its sound, in audio mode).
