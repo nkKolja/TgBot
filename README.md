@@ -414,7 +414,7 @@ Send the bot `/feed` and add the address it replies with:
 
 For podcast users, in a private chat with the bot:
 
-- A link brings up buttons: video, audio or podcast.
+- A link is replaced by a small message with buttons under it: video, audio or podcast.
 - `/podcast` sends every following link straight to the feed. `/video` and
   `/audio` switch to those modes, and `/start` brings the buttons back.
 - `/feed` shows the feed address, `/remove` deletes one of the 10 newest episodes.
@@ -452,6 +452,7 @@ finished files ever appear in them.
 - `/audio` — switch to audio mode
 - `/video <link>`, `/audio <link>` — fetch that one link that way, without changing the mode. Also works sent as a reply to a message with a link (someone's video in a group, say, to get its sound)
 - Send a link — bot downloads and sends back the video or audio
+- In a private chat, a message with a link is deleted and a small message with just the link, without the preview, takes its place. Messages with an attachment or several links are kept, and so is everything in groups
 - Send a video file — it comes back as a video Telegram plays (see [Converting video files](#converting-video-files-sent-to-the-bot))
 - Instagram posts and other photo posts come back as photos (albums for carousels)
 - SoundCloud links always come back as audio
