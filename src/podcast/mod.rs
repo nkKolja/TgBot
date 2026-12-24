@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use teloxide::types::UserId;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 pub mod bot;
 mod feed;
@@ -57,19 +57,38 @@ impl Podcasts {
     }
 }
 
-/// Prepare the folders, then run the feed server and the hourly clean-up in the
-/// background.
-pub async fn start(podcasts: &Arc<Podcasts>, config: &PodcastConfig) {
-    for folder in podcasts.folders() {
-        match folder.refresh().await {
-            Ok(()) => info!("Podcast folder ready: {}", folder.dir().display()),
-            // Kept: an external disk may simply not be mounted yet.
-            Err(e) => error!("Podcast folder {} is not usable right now: {e}", folder.dir().display()),
-        }
-    }
+/// Prepare the folders and run the feed server and the hourly clean-up, all in
+/// the background: a disk that is missing or waiting for permission must not
+/// keep the rest of the bot from starting.
+pub fn start(podcasts: &Arc<Podcasts>, config: &PodcastConfig) {
+    let opening: Vec<_> = podcasts.folders().cloned().map(|f| tokio::spawn(open(f))).collect();
     tokio::spawn(server::serve(podcasts.clone(), config.port));
     if let Some(days) = config.retention_days {
-        tokio::spawn(clean_up_hourly(podcasts.clone(), days));
+        let podcasts = podcasts.clone();
+        tokio::spawn(async move {
+            for folder in opening {
+                let _ = folder.await;
+            }
+            clean_up_hourly(podcasts, days).await;
+        });
+    }
+}
+
+async fn open(folder: Arc<Folder>) {
+    let dir = folder.dir().display().to_string();
+    let mut opening = tokio::spawn(folder.open());
+    let result = match tokio::time::timeout(Duration::from_secs(5), &mut opening).await {
+        Ok(result) => result,
+        Err(_) => {
+            warn!("Still waiting for podcast folder {dir}: macOS may be asking on screen to allow access");
+            opening.await
+        }
+    };
+    match result {
+        Ok(Ok(())) => info!("Podcast folder ready: {dir}"),
+        // Kept: an external disk may simply not be mounted yet.
+        Ok(Err(e)) => error!("Podcast folder {dir} is not usable right now: {e}"),
+        Err(e) => error!("Podcast folder {dir} could not be opened: {e}"),
     }
 }
 
@@ -114,5 +133,50 @@ pub mod tests {
         assert!(Arc::ptr_eq(get(1), get(2)));
         assert!(!Arc::ptr_eq(get(1), get(3)));
         assert!(p.folder(UserId(4)).is_none());
+    }
+
+    /// A FIFO blocks whoever opens it, as macOS does until someone allows
+    /// access to a disk.
+    #[tokio::test]
+    async fn a_blocked_folder_holds_up_nothing_else() {
+        let root = tempfile::TempDir::new().unwrap();
+        let dir = root.path().join("Kolja");
+        std::fs::create_dir(&dir).unwrap();
+        let index = dir.join("episodes.json");
+        assert!(std::process::Command::new("mkfifo").arg(&index).status().unwrap().success());
+
+        let p = podcasts(root.path(), &[(1, "Kolja"), (2, "Milica")]);
+        let config = PodcastConfig {
+            users: Vec::new(),
+            base_url: String::new(),
+            port: 0,
+            retention_days: Some(1),
+            download_timeout: Duration::from_secs(60),
+        };
+        start(&p, &config);
+        let (blocked, fine) = (p.folder(UserId(1)).unwrap(), p.folder(UserId(2)).unwrap());
+        let opened = |folder: Arc<Folder>| async move {
+            for _ in 0..200 {
+                if folder.is_opened() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        assert!(opened(fine.clone()).await);
+        assert!(fine.feed_url().await.is_ok());
+        assert!(!blocked.is_opened());
+        assert!(blocked.feed_url().await.unwrap_err().to_string().contains("није доступан"));
+
+        // Access is granted: the folder comes to life without a restart.
+        // Swap in a real index first, so that only the waiting open sees the FIFO.
+        let mut gate = std::fs::File::options().write(true).open(&index).unwrap();
+        std::fs::write(dir.join("real"), "[]").unwrap();
+        std::fs::rename(dir.join("real"), &index).unwrap();
+        std::io::Write::write_all(&mut gate, b"[]").unwrap();
+        drop(gate);
+        assert!(opened(blocked.clone()).await);
+        assert!(blocked.feed_url().await.is_ok());
     }
 }

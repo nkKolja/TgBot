@@ -150,7 +150,7 @@ pub async fn handle_command(
             }
             Err(e) => report(&bot, msg.chat.id, &e.to_string()).await?,
         },
-        PodcastCmd::Remove => match folder.episodes() {
+        PodcastCmd::Remove => match folder.refresh().await.and_then(|()| folder.episodes()) {
             Ok(episodes) if episodes.is_empty() => {
                 bot.send_message(msg.chat.id, "Нема ниједне епизоде.").await?;
             }

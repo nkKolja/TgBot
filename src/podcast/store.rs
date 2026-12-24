@@ -3,12 +3,14 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, OnceCell, Semaphore};
+use tokio::sync::{Mutex, MutexGuard, OnceCell, Semaphore};
 use tracing::{info, warn};
 
 use super::feed;
@@ -17,6 +19,10 @@ use crate::download::BoxError;
 const INDEX_FILE: &str = "episodes.json";
 const FEED_FILE: &str = "feed.xml";
 const SECRET_FILE: &str = ".feed-secret";
+
+/// How long to wait for the folder while something else holds it: at worst,
+/// macOS asking on screen whether the bot may use the disk.
+const LOCK_WAIT: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(15) };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Episode {
@@ -54,6 +60,8 @@ pub struct Folder {
     /// also what makes the duplicate check reliable.
     pub jobs: Semaphore,
     secret: OnceCell<String>,
+    /// Set once the folder has been opened, whether or not that worked.
+    opened: AtomicBool,
 }
 
 impl Folder {
@@ -64,6 +72,7 @@ impl Folder {
             lock: Mutex::new(()),
             jobs: Semaphore::new(1),
             secret: OnceCell::new(),
+            opened: AtomicBool::new(false),
         }
     }
 
@@ -78,10 +87,35 @@ impl Folder {
     /// Create what is missing and rewrite the feed, which picks up a changed
     /// PODCAST_BASE_URL.
     pub async fn refresh(&self) -> Result<(), BoxError> {
-        let _guard = self.lock.lock().await;
-        std::fs::create_dir_all(&self.dir)?;
-        let episodes = self.load()?;
-        self.write_feed(&episodes).await
+        let _guard = self.lock().await?;
+        let result = async {
+            std::fs::create_dir_all(&self.dir)?;
+            let episodes = self.load()?;
+            self.write_feed(&episodes).await
+        }
+        .await;
+        self.opened.store(true, Ordering::Release);
+        result
+    }
+
+    /// `refresh` for startup, on a thread of its own: while macOS waits for
+    /// someone to allow access to the disk, opening a file blocks, for days if
+    /// need be. It holds the lock meanwhile, so others wait there and give up
+    /// instead of blocking as well.
+    pub async fn open(self: std::sync::Arc<Self>) -> Result<(), BoxError> {
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || runtime.block_on(self.refresh())).await?
+    }
+
+    /// Whether the folder can be read without the risk of blocking.
+    pub fn is_opened(&self) -> bool {
+        self.opened.load(Ordering::Acquire)
+    }
+
+    async fn lock(&self) -> Result<MutexGuard<'_, ()>, BoxError> {
+        tokio::time::timeout(LOCK_WAIT, self.lock.lock())
+            .await
+            .map_err(|_| "Подкаст фолдер тренутно није доступан. Провери диск и дозволе на серверу.".into())
     }
 
     pub async fn feed_url(&self) -> Result<String, BoxError> {
@@ -120,7 +154,7 @@ impl Folder {
         audio: &Path,
         cover: Option<&Path>,
     ) -> Result<(), BoxError> {
-        let _guard = self.lock.lock().await;
+        let _guard = self.lock().await?;
         std::fs::create_dir_all(&self.dir)?;
         let mut episodes = self.load()?;
 
@@ -156,7 +190,7 @@ impl Folder {
     }
 
     async fn remove_where(&self, unwanted: impl Fn(&Episode) -> bool) -> Result<Vec<Episode>, BoxError> {
-        let _guard = self.lock.lock().await;
+        let _guard = self.lock().await?;
         let (mut removed, mut kept, mut failure) = (Vec::new(), Vec::new(), None);
         for episode in self.load()? {
             if !unwanted(&episode) {

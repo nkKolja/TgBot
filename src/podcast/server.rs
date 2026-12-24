@@ -39,7 +39,7 @@ pub async fn serve(podcasts: Arc<Podcasts>, port: u16) {
 }
 
 fn folder<'a>(podcasts: &'a Podcasts, secret: &str) -> Option<&'a Arc<Folder>> {
-    podcasts.folders().find(|f| f.has_secret(secret))
+    podcasts.folders().find(|f| f.is_opened() && f.has_secret(secret))
 }
 
 async fn feed(State(podcasts): State<Arc<Podcasts>>, Path(secret): Path<String>, req: Request) -> Response {

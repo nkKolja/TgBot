@@ -118,7 +118,7 @@ async fn main() {
 
     let podcasts = Arc::new(Podcasts::new(config.podcast.as_ref()));
     if let Some(podcast_config) = &config.podcast {
-        podcast::start(&podcasts, podcast_config).await;
+        podcast::start(&podcasts, podcast_config);
         podcast::bot::register_commands(&bot, &podcasts).await;
     }
 

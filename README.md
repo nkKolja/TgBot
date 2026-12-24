@@ -227,6 +227,11 @@ Also works without the service installed — just updates tools and rebuilds:
 cargo run -- service update
 ```
 
+On macOS, `install` and `update` also sign the bot with a certificate they create
+once in `~/.config/tgbot/signing`, so permissions such as access to an external
+disk survive updates. The first signed build asks one more time. Keep that
+folder private; if you delete it, macOS asks again.
+
 ### Uninstall
 
 Stops the service and removes the plist:
@@ -375,8 +380,10 @@ PODCAST_BASE_URL=https://your-mac.your-tailnet.ts.net
 
 If a folder is on an external disk and the bot runs as a background service,
 macOS has to allow it access to removable volumes (**System Settings → Privacy &
-Security → Files and Folders**, or **Full Disk Access**). It may ask again after
-a rebuild.
+Security → Files and Folders**, or **Full Disk Access**). Until someone allows it,
+podcasts do not work, but the rest of the bot does. Update with
+`cargo run -- service update`: a plain `cargo build` is unsigned, and macOS asks
+again.
 
 ### 2. Make the feed reachable
 
