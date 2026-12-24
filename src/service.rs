@@ -95,6 +95,107 @@ fn build(repo: &Path) {
     }
 }
 
+/// Sign the release binary with a certificate made once and kept for this
+/// purpose. macOS ties permissions, such as access to an external disk, to the
+/// signature. An unsigned build counts as a new program every time, so it would
+/// ask again after every update, and block the bot until someone answers.
+fn sign(repo: &Path) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    println!("Signing...");
+    let identity = dirs::home_dir().expect("cannot determine home dir").join(".config/tgbot/signing");
+    if let Err(e) = sign_with(&identity, &repo.join("target/release/tgbot")) {
+        eprintln!("Could not sign the bot ({e}). It works, but macOS may ask for permissions again.");
+    }
+}
+
+fn sign_with(identity: &Path, binary: &Path) -> Result<(), String> {
+    let (key, cert) = (identity.join("key.pem"), identity.join("cert.pem"));
+    if !key.is_file() || !cert.is_file() {
+        create_identity(identity, &key, &cert)?;
+    }
+
+    // codesign only takes keys from a keychain. A throwaway one keeps this out
+    // of the user's own and needs no password from them.
+    let tmp = tempfile::TempDir::new().map_err(|e| e.to_string())?;
+    let (keychain, bundle) = (tmp.path().join("signing.keychain"), tmp.path().join("identity.p12"));
+    let openssl = |args: &[&str], paths: [(&str, &Path); 3]| {
+        let mut cmd = Command::new("/usr/bin/openssl");
+        cmd.args(args);
+        for (flag, path) in paths {
+            cmd.arg(flag).arg(path);
+        }
+        output_of(&mut cmd)
+    };
+    openssl(
+        &["pkcs12", "-export", "-passout", "pass:tgbot"],
+        [("-inkey", &key), ("-in", &cert), ("-out", &bundle)],
+    )?;
+    let print = output_of(Command::new("/usr/bin/openssl")
+        .args(["x509", "-noout", "-fingerprint", "-sha1", "-in"])
+        .arg(&cert))?;
+    let print: String = print.rsplit('=').next().unwrap_or("").chars().filter(char::is_ascii_hexdigit).collect();
+
+    let security = |args: &[&str]| output_of(Command::new("/usr/bin/security").args(args).arg(&keychain));
+    security(&["create-keychain", "-p", "tgbot"])?;
+    let signed = security(&["unlock-keychain", "-p", "tgbot"])
+        .and_then(|_| {
+            output_of(Command::new("/usr/bin/security")
+                .arg("import")
+                .arg(&bundle)
+                .args(["-P", "tgbot", "-T", "/usr/bin/codesign", "-k"])
+                .arg(&keychain))
+        })
+        // Without this, codesign asks on screen whether it may use the key.
+        .and_then(|_| security(&["set-key-partition-list", "-S", "apple-tool:,apple:", "-s", "-k", "tgbot"]))
+        .and_then(|_| {
+            output_of(Command::new("/usr/bin/codesign")
+                .args(["--force", "--identifier", PLIST_NAME, "--sign", &print, "--keychain"])
+                .arg(&keychain)
+                .arg(binary))
+        });
+    let _ = security(&["delete-keychain"]);
+    signed.map(|_| ())
+}
+
+/// A self-signed code signing certificate, readable only by this user.
+fn create_identity(dir: &Path, key: &Path, cert: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let io = |e: std::io::Error| e.to_string();
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(io)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io)?;
+    let config = dir.join("openssl.cnf");
+    fs::write(
+        &config,
+        "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n\
+         [dn]\nCN=TgBot local signing\n\
+         [ext]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\n\
+         extendedKeyUsage=critical,codeSigning\n",
+    )
+    .map_err(io)?;
+    let made = output_of(Command::new("/usr/bin/openssl")
+        .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "7300", "-config"])
+        .arg(&config)
+        .arg("-keyout")
+        .arg(key)
+        .arg("-out")
+        .arg(cert));
+    let _ = fs::remove_file(&config);
+    made?;
+    fs::set_permissions(key, fs::Permissions::from_mode(0o600)).map_err(io)
+}
+
+/// Run a command quietly. Returns what it printed, or its complaint.
+fn output_of(cmd: &mut Command) -> Result<String, String> {
+    let name = cmd.get_program().to_string_lossy().into_owned();
+    let out = cmd.output().map_err(|e| format!("{name}: {e}"))?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+    }
+    Err(format!("{name}: {}", String::from_utf8_lossy(&out.stderr).trim()))
+}
+
 fn do_install() {
     let repo = repo_dir();
     let plist_src = repo.join(PLIST_TEMPLATE);
@@ -105,6 +206,7 @@ fn do_install() {
     }
 
     build(&repo);
+    sign(&repo);
 
     // Re-running install must not fail because the service is already loaded.
     stop_service();
@@ -315,7 +417,9 @@ fn do_update() {
     }
 
     update_tools();
-    build(&repo_dir());
+    let repo = repo_dir();
+    build(&repo);
+    sign(&repo);
 
     if installed {
         start_service();
@@ -374,6 +478,27 @@ pub fn run(args: &[String]) -> ExitCode {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_new_build_passes_for_the_same_program() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let identity = dir.path().join("signing");
+        // Two different programs stand in for two builds.
+        let builds = [("/usr/bin/true", "one"), ("/bin/ls", "two")].map(|(from, name)| {
+            let path = dir.path().join(name);
+            fs::copy(from, &path).unwrap();
+            sign_with(&identity, &path).unwrap();
+            path
+        });
+        let shown = output_of(Command::new("codesign").args(["-d", "-r-"]).arg(&builds[0])).unwrap();
+        let requirement = shown.split_once("designated => ").unwrap().1;
+        assert!(requirement.contains(PLIST_NAME) && requirement.contains("certificate leaf"), "{requirement}");
+        output_of(Command::new("codesign").args(["--verify", &format!("-R={requirement}")]).arg(&builds[1])).unwrap();
+
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&identity), mode(&identity.join("key.pem"))), (0o700, 0o600));
+    }
 
     #[test]
     fn ownership_is_read_from_the_package_manager_listing() {
