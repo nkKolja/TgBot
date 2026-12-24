@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use teloxide::prelude::*;
 use teloxide::types::{
-    BotCommandScope, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, MessageId,
+    BotCommandScope, InlineKeyboardButton, InlineKeyboardMarkup, MessageId,
     ParseMode, ReactionType, Recipient, ReplyParameters,
 };
 use teloxide::utils::command::BotCommands;
@@ -17,7 +17,9 @@ use super::pipeline::{make_episode, Outcome};
 use super::store::Folder;
 use super::Podcasts;
 use crate::config::Config;
-use crate::handlers::{find_link, process_link, sender_id, LongVideo};
+use crate::handlers::{
+    find_link, no_preview, post_small_link, process_link, sender_id, LongVideo,
+};
 use crate::helpers::user_facing_error;
 use crate::types::{Cmd, Mode, PendingDownloads, PodcastCmd, UserModes};
 
@@ -103,18 +105,16 @@ pub async fn welcome(bot: &Bot, chat: ChatId) -> ResponseResult<()> {
     Ok(())
 }
 
-/// Ask what to do with the link in `msg`. The question is a reply to it, which
-/// is how the button press finds the link again, even after a restart.
-pub async fn offer(bot: &Bot, msg: &Message) -> ResponseResult<()> {
-    let keyboard = InlineKeyboardMarkup::new([[
+/// Ask what to do with the link in `msg`: a small message with the link and
+/// buttons under it takes its place. The link is in the message itself, which
+/// is how the button press finds it again, even after a restart.
+pub async fn offer(bot: &Bot, msg: &Message, url: &str) -> ResponseResult<()> {
+    let buttons = InlineKeyboardMarkup::new([[
         InlineKeyboardButton::callback("🎬 Видео", PICK_VIDEO),
         InlineKeyboardButton::callback("🎵 Аудио", PICK_AUDIO),
         InlineKeyboardButton::callback("🎙 Подкаст", PICK_PODCAST),
     ]]);
-    bot.send_message(msg.chat.id, "Шта да направим од овога?")
-        .reply_parameters(ReplyParameters::new(msg.id))
-        .reply_markup(keyboard)
-        .await?;
+    post_small_link(bot, msg, url, Some(buttons)).await?;
     Ok(())
 }
 
@@ -145,13 +145,7 @@ pub async fn handle_command(
                 )
                 .parse_mode(ParseMode::Html)
                 // A preview would send the private address to Telegram's crawler.
-                .link_preview_options(LinkPreviewOptions {
-                    is_disabled: true,
-                    url: None,
-                    prefer_small_media: false,
-                    prefer_large_media: false,
-                    show_above_text: false,
-                })
+                .link_preview_options(no_preview())
                 .await?;
             }
             Err(e) => report(&bot, msg.chat.id, &e.to_string()).await?,
@@ -214,18 +208,19 @@ pub async fn handle_callback(
         return Ok(());
     }
 
-    let link = buttons.reply_to_message().and_then(|m| find_link(m).map(|url| (m, url)));
+    // Buttons sent by older versions are a reply to the link instead.
+    let link = [Some(buttons), buttons.reply_to_message()]
+        .into_iter()
+        .flatten()
+        .find_map(|m| find_link(m).map(|url| (m, url)));
     let Some((link_msg, url)) = link else {
         bot.answer_callback_query(q.id.clone()).text("Линк је истекао, пошаљи поново.").await?;
         return Ok(());
     };
     bot.answer_callback_query(q.id.clone()).await?;
-    // Take the buttons away first. When they are already gone, this is the
-    // second half of a double tap.
-    if bot.delete_message(buttons.chat.id, buttons.id).await.is_err()
-        // Messages older than two days cannot be deleted, only edited.
-        && bot.edit_message_reply_markup(buttons.chat.id, buttons.id).await.is_err()
-    {
+    // Take the buttons away first; the link stays. When they are already gone,
+    // this is the second half of a double tap.
+    if bot.edit_message_reply_markup(buttons.chat.id, buttons.id).await.is_err() {
         return Ok(());
     }
 
@@ -233,7 +228,7 @@ pub async fn handle_callback(
         PICK_VIDEO => Mode::Video,
         PICK_AUDIO => Mode::Audio,
         PICK_PODCAST => {
-            spawn_job(&bot, link_msg, uid, url, &podcasts, &config);
+            spawn_job(&bot, (link_msg.chat.id, link_msg.id), uid, url, &podcasts, &config);
             return Ok(());
         }
         _ => return Ok(()),
@@ -242,10 +237,11 @@ pub async fn handle_callback(
 }
 
 /// Make an episode in the background, so a long download does not hold up the
-/// user's other messages. Links sent meanwhile queue up behind it.
+/// user's other messages. Links sent meanwhile queue up behind it. `link` is
+/// the message that stands for the link: it shows the progress.
 pub fn spawn_job(
     bot: &Bot,
-    link_msg: &Message,
+    (chat, link): (ChatId, MessageId),
     uid: UserId,
     url: String,
     podcasts: &Podcasts,
@@ -253,7 +249,6 @@ pub fn spawn_job(
 ) {
     let Some(folder) = podcasts.folder(uid).cloned() else { return };
     let (bot, config) = (bot.clone(), config.clone());
-    let (chat, link) = (link_msg.chat.id, link_msg.id);
     tokio::spawn(async move {
         if let Err(e) = job(&bot, chat, link, &url, &folder, &config).await {
             error!("Could not report on podcast link {url}: {e}");
@@ -508,7 +503,6 @@ mod tests {
         let chat = Chat::new(podcasts(dir.path(), &[(MEMBER, "Kolja")])).await;
 
         let calls = chat.text(MEMBER, LINK).await;
-        assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].1["reply_markup"]["inline_keyboard"][0][2]["callback_data"], PICK_PODCAST);
 
         let calls = chat.text(MEMBER, "/feed").await;
@@ -546,6 +540,62 @@ mod tests {
         let calls = chat.update(json!({"update_id": 1, "message": file})).await;
         assert!(calls.iter().any(|(m, _)| m == "GetFile"), "{calls:?}");
         assert!(!mentions_podcasts(&calls), "{calls:?}");
+    }
+
+    /// The calls that post, change or delete messages, in order.
+    fn steps(calls: &[(String, Value)]) -> Vec<&str> {
+        calls.iter().map(|(m, _)| m.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_link_message_makes_way_for_a_small_one() {
+        let dir = TempDir::new().unwrap();
+        let chat = Chat::new(podcasts(dir.path(), &[(MEMBER, "Kolja")])).await;
+
+        // With buttons for a podcast user, without for anyone else; the last
+        // message is the failure report, since downloads fail here.
+        let offer = chat.text(MEMBER, LINK).await;
+        assert_eq!(steps(&offer), ["SendMessage", "DeleteMessage"]);
+        let plain = chat.text(STRANGER, LINK).await;
+        assert_eq!(steps(&plain), ["SendMessage", "DeleteMessage", "SendMessage"]);
+        let command = chat.text(STRANGER, &format!("/audio {LINK}")).await;
+        assert_eq!(steps(&command), ["SendMessage", "DeleteMessage", "SendMessage"]);
+        for calls in [&offer, &plain, &command] {
+            assert_eq!(calls[0].1["text"], LINK);
+            assert_eq!(calls[0].1["link_preview_options"]["is_disabled"], true);
+            assert_eq!(calls[1].1["message_id"], 7);
+        }
+
+        // Tapping a button takes the buttons away and keeps the link.
+        let calls = chat
+            .update(json!({"update_id": 1, "callback_query": {
+                "id": "1", "chat_instance": "1", "data": PICK_AUDIO,
+                "message": message(MEMBER, "private", LINK),
+                "from": {"id": MEMBER, "is_bot": false, "first_name": "u"},
+            }}))
+            .await;
+        assert_eq!(steps(&calls), ["AnswerCallbackQuery", "EditMessageReplyMarkup", "SendMessage"]);
+    }
+
+    #[tokio::test]
+    async fn messages_with_more_than_one_link_are_kept() {
+        let dir = TempDir::new().unwrap();
+        let chat = Chat::new(podcasts(dir.path(), &[(MEMBER, "Kolja")])).await;
+
+        let mut two_links = message(STRANGER, "private", &format!("{LINK} {LINK}"));
+        two_links["entities"] = json!([
+            {"type": "url", "offset": 0, "length": LINK.len()},
+            {"type": "url", "offset": LINK.len() + 1, "length": LINK.len()},
+        ]);
+        let calls = chat.update(json!({"update_id": 1, "message": two_links})).await;
+        assert_eq!(steps(&calls), ["SendMessage"], "only the failure report");
+
+        let mut photo = message(STRANGER, "private", "");
+        photo.as_object_mut().unwrap().remove("text");
+        photo["photo"] = json!([{"file_id": "f", "file_unique_id": "u", "file_size": 1, "width": 1, "height": 1}]);
+        photo["caption"] = json!(LINK);
+        let calls = chat.update(json!({"update_id": 1, "message": photo})).await;
+        assert_eq!(steps(&calls), ["SendMessage"], "only the failure report");
     }
 
     #[tokio::test]

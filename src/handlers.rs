@@ -3,9 +3,10 @@ use std::time::Instant;
 
 use teloxide::prelude::*;
 use teloxide::types::{
-    InlineKeyboardButton, InlineKeyboardMarkup, MessageEntityKind, ReplyParameters,
+    InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, MessageEntityKind,
+    MessageId, ReplyParameters,
 };
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
 use crate::convert::{convert_upload, Outcome, Upload};
@@ -58,6 +59,67 @@ fn has_any_link(msg: &Message) -> bool {
         .any(|e| matches!(e.kind, MessageEntityKind::Url | MessageEntityKind::TextLink { .. }))
 }
 
+/// Whether a message can make way for a small one with just its link. Only in
+/// private chats, and only when nothing else would be lost with it: not an
+/// attached photo or video, and not a second link.
+fn replaceable(msg: &Message) -> bool {
+    let links = msg
+        .entities()
+        .into_iter()
+        .flatten()
+        .filter(|e| matches!(e.kind, MessageEntityKind::Url | MessageEntityKind::TextLink { .. }))
+        .count();
+    msg.chat.is_private() && msg.text().is_some() && links <= 1
+}
+
+/// Post just the link, without the big preview, optionally with buttons under
+/// it, and delete the message it came in.
+pub(crate) async fn post_small_link(
+    bot: &Bot,
+    msg: &Message,
+    url: &str,
+    buttons: Option<InlineKeyboardMarkup>,
+) -> ResponseResult<Message> {
+    let mut req = bot.send_message(msg.chat.id, url).link_preview_options(no_preview());
+    if let Some(buttons) = buttons {
+        req = req.reply_markup(buttons);
+    }
+    let small = req.await?;
+    // Only now that the link is safe in its own message.
+    if replaceable(msg) {
+        if let Err(e) = bot.delete_message(msg.chat.id, msg.id).await {
+            warn!("Could not delete a link message: {e}");
+        }
+    }
+    Ok(small)
+}
+
+/// Swap a link message for a small one where that is possible. Returns the
+/// message that now stands for the link.
+async fn shrink_link(bot: &Bot, msg: &Message, url: &str) -> MessageId {
+    if !replaceable(msg) {
+        return msg.id;
+    }
+    match post_small_link(bot, msg, url, None).await {
+        Ok(small) => small.id,
+        Err(e) => {
+            // Purely cosmetic: the download goes ahead either way.
+            warn!("Could not post a small link: {e}");
+            msg.id
+        }
+    }
+}
+
+pub(crate) fn no_preview() -> LinkPreviewOptions {
+    LinkPreviewOptions {
+        is_disabled: true,
+        url: None,
+        prefer_small_media: false,
+        prefer_large_media: false,
+        show_above_text: false,
+    }
+}
+
 /// What to do about a video longer than LONG_VIDEO_SECS.
 #[derive(Clone, Copy)]
 pub(crate) enum LongVideo {
@@ -103,7 +165,11 @@ pub async fn handle_command(
             // fetches that one link this way and leaves the saved mode alone.
             // The command parser drops the arguments, so the link used to be
             // lost.
-            let link = find_link(&msg).or_else(|| msg.reply_to_message().and_then(find_link));
+            let own_link = find_link(&msg);
+            if let Some(url) = &own_link {
+                shrink_link(&bot, &msg, url).await;
+            }
+            let link = own_link.or_else(|| msg.reply_to_message().and_then(find_link));
             if let Some(url) = link {
                 return process_link(&bot, &msg, url, mode, LongVideo::Download, &pending, &config)
                     .await;
@@ -136,12 +202,14 @@ pub async fn handle_message(
     if let Some(url) = find_link(&msg) {
         let mode = match podcast::bot::link_action(podcast::bot::allowed(&msg, &podcasts), sticky) {
             LinkAction::Send(mode) => mode,
-            LinkAction::Offer => return podcast::bot::offer(&bot, &msg).await,
+            LinkAction::Offer => return podcast::bot::offer(&bot, &msg, &url).await,
             LinkAction::Podcast => {
-                podcast::bot::spawn_job(&bot, &msg, uid, url, &podcasts, &config);
+                let link = shrink_link(&bot, &msg, &url).await;
+                podcast::bot::spawn_job(&bot, (msg.chat.id, link), uid, url, &podcasts, &config);
                 return Ok(());
             }
         };
+        shrink_link(&bot, &msg, &url).await;
         return process_link(&bot, &msg, url, mode, LongVideo::Ask, &pending, &config).await;
     }
 
