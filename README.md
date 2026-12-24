@@ -421,7 +421,9 @@ Send the bot `/feed` and add the address it replies with:
 
 For podcast users, in a private chat with the bot:
 
-- A link is replaced by a small message with buttons under it: video, audio or podcast.
+- A link is replaced by a small message without the preview. Anything up to
+  `LONG_VIDEO_SECS` (5 minutes) then comes back as a video right away; longer
+  ones get buttons: video, audio or podcast.
 - `/podcast` sends every following link straight to the feed. `/video` and
   `/audio` switch to those modes, and `/start` brings the buttons back.
 - `/feed` shows the feed address, `/remove` deletes one of the 10 newest episodes.

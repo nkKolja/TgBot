@@ -91,13 +91,13 @@ pub async fn welcome(bot: &Bot, chat: ChatId) -> ResponseResult<()> {
     bot.send_message(
         chat,
         format!(
-            "Ђе с' {}. Пошаљи линк па изабери: видео, аудио или подкаст.\n\
+            "Ђе с' {}. Пошаљи линк. Кратак видео шаљем одмах, а за дужи бираш: видео, аудио или подкаст.\n\
              /video - видео мод\n\
              /audio - аудио мод\n\
              /podcast - подкаст мод\n\
              /feed - линк твог фида\n\
              /remove - обриши епизоду\n\
-             /start - поново питај за сваки линк",
+             /start - поново питај за дуже видее",
             crate::helpers::random_greeting()
         ),
     )
@@ -105,16 +105,21 @@ pub async fn welcome(bot: &Bot, chat: ChatId) -> ResponseResult<()> {
     Ok(())
 }
 
-/// Ask what to do with the link in `msg`: a small message with the link and
-/// buttons under it takes its place. The link is in the message itself, which
-/// is how the button press finds it again, even after a restart.
-pub async fn offer(bot: &Bot, msg: &Message, url: &str) -> ResponseResult<()> {
+/// Ask what to do with the link in `msg`, with buttons under the small message
+/// that took its place (`link`), or under a new one if `msg` was kept. The link
+/// is in the message itself, which is how the button press finds it again, even
+/// after a restart.
+pub async fn offer(bot: &Bot, msg: &Message, link: MessageId, url: &str) -> ResponseResult<()> {
     let buttons = InlineKeyboardMarkup::new([[
         InlineKeyboardButton::callback("🎬 Видео", PICK_VIDEO),
         InlineKeyboardButton::callback("🎵 Аудио", PICK_AUDIO),
         InlineKeyboardButton::callback("🎙 Подкаст", PICK_PODCAST),
     ]]);
-    post_small_link(bot, msg, url, Some(buttons)).await?;
+    if link == msg.id {
+        post_small_link(bot, msg, url, Some(buttons)).await?;
+    } else {
+        bot.edit_message_reply_markup(msg.chat.id, link).reply_markup(buttons).await?;
+    }
     Ok(())
 }
 
@@ -233,7 +238,8 @@ pub async fn handle_callback(
         }
         _ => return Ok(()),
     };
-    process_link(&bot, link_msg, url, mode, LongVideo::Ask, &pending, &config).await
+    // The buttons were the question about its length already.
+    process_link(&bot, link_msg, url, mode, LongVideo::Download, &pending, &config).await
 }
 
 /// Make an episode in the background, so a long download does not hold up the
@@ -345,9 +351,25 @@ mod tests {
         modes: UserModes,
         podcasts: Arc<Podcasts>,
         config: Arc<Config>,
+        _tools: TempDir,
     }
 
     impl Chat {
+        /// Every link is to a video of `secs`.
+        async fn with_videos_of(secs: u32, podcasts: Arc<Podcasts>) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let mut chat = Self::new(podcasts).await;
+            let fake = chat._tools.path().join("yt-dlp");
+            {
+                let _exec = crate::exec_lock();
+                let script = format!("#!/bin/sh\ncase \"$*\" in *'--print duration'*) echo {secs};; *) exit 1;; esac\n");
+                std::fs::write(&fake, script).unwrap();
+                std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            Arc::get_mut(&mut chat.config).unwrap().ytdlp_bin = fake;
+            chat
+        }
+
         async fn new(podcasts: Arc<Podcasts>) -> Self {
             let calls = Calls::default();
             let app = axum::Router::new()
@@ -357,7 +379,9 @@ mod tests {
                         |State(calls): State<Calls>, Path((_, method)): Path<(String, String)>, body: String| async move {
                             let body = serde_json::from_str(&body).unwrap_or(Value::Null);
                             let result = if method.starts_with("Send") || method.starts_with("EditMessage") {
-                                message(MEMBER, "private", "")
+                                let mut sent = message(MEMBER, "private", "");
+                                sent["message_id"] = json!(8);
+                                sent
                             } else {
                                 json!(true)
                             };
@@ -385,6 +409,7 @@ mod tests {
                 modes: Arc::new(DashMap::new()),
                 podcasts,
                 config: Arc::new(config),
+                _tools: TempDir::new().unwrap(),
             }
         }
 
@@ -500,10 +525,10 @@ mod tests {
     #[tokio::test]
     async fn members_get_buttons_commands_and_their_feed() {
         let dir = TempDir::new().unwrap();
-        let chat = Chat::new(podcasts(dir.path(), &[(MEMBER, "Kolja")])).await;
+        let chat = Chat::with_videos_of(301, podcasts(dir.path(), &[(MEMBER, "Kolja")])).await;
 
         let calls = chat.text(MEMBER, LINK).await;
-        assert_eq!(calls[0].1["reply_markup"]["inline_keyboard"][0][2]["callback_data"], PICK_PODCAST);
+        assert_eq!(calls.last().unwrap().1["reply_markup"]["inline_keyboard"][0][2]["callback_data"], PICK_PODCAST);
 
         let calls = chat.text(MEMBER, "/feed").await;
         let folder = chat.podcasts.folder(UserId(MEMBER)).unwrap();
@@ -511,7 +536,7 @@ mod tests {
 
         // A chosen mode silences the buttons; /start brings them back.
         chat.text(MEMBER, "/video").await;
-        assert!(!format!("{:?}", chat.text(MEMBER, LINK).await).contains("inline_keyboard"));
+        assert!(!format!("{:?}", chat.text(MEMBER, LINK).await).contains(PICK_PODCAST));
         chat.text(MEMBER, "/podcast").await;
         assert!(!format!("{:?}", chat.text(MEMBER, LINK).await).contains("inline_keyboard"));
         chat.text(MEMBER, "/start").await;
@@ -550,12 +575,12 @@ mod tests {
     #[tokio::test]
     async fn a_link_message_makes_way_for_a_small_one() {
         let dir = TempDir::new().unwrap();
-        let chat = Chat::new(podcasts(dir.path(), &[(MEMBER, "Kolja")])).await;
+        let chat = Chat::with_videos_of(301, podcasts(dir.path(), &[(MEMBER, "Kolja")])).await;
 
         // With buttons for a podcast user, without for anyone else; the last
         // message is the failure report, since downloads fail here.
         let offer = chat.text(MEMBER, LINK).await;
-        assert_eq!(steps(&offer), ["SendMessage", "DeleteMessage"]);
+        assert_eq!(steps(&offer), ["SendMessage", "DeleteMessage", "EditMessageReplyMarkup"]);
         let plain = chat.text(STRANGER, LINK).await;
         assert_eq!(steps(&plain), ["SendMessage", "DeleteMessage", "SendMessage"]);
         let command = chat.text(STRANGER, &format!("/audio {LINK}")).await;
@@ -575,6 +600,28 @@ mod tests {
             }}))
             .await;
         assert_eq!(steps(&calls), ["AnswerCallbackQuery", "EditMessageReplyMarkup", "SendMessage"]);
+    }
+
+    #[tokio::test]
+    async fn short_videos_come_without_a_question() {
+        let dir = TempDir::new().unwrap();
+        // Up to LONG_VIDEO_SECS, or of unknown length: straight to the
+        // download, which fails here and is reported.
+        for chat in [
+            Chat::with_videos_of(300, podcasts(dir.path(), &[(MEMBER, "Kolja")])).await,
+            Chat::new(podcasts(dir.path(), &[(MEMBER, "Kolja")])).await,
+        ] {
+            let calls = chat.text(MEMBER, LINK).await;
+            assert_eq!(steps(&calls), ["SendMessage", "DeleteMessage", "SendMessage"]);
+            assert!(!format!("{calls:?}").contains("inline_keyboard"), "{calls:?}");
+            // It is no mode: the next long video still gets the buttons.
+            assert!(chat.modes.is_empty());
+        }
+
+        // Tapping "video" for a long one is the answer, not a new question.
+        let chat = Chat::with_videos_of(3000, podcasts(dir.path(), &[(MEMBER, "Kolja")])).await;
+        let calls = chat.tap(MEMBER, PICK_VIDEO).await;
+        assert!(!format!("{calls:?}").contains("long_continue"), "{calls:?}");
     }
 
     #[tokio::test]
