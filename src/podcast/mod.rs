@@ -63,15 +63,13 @@ impl Podcasts {
 pub fn start(podcasts: &Arc<Podcasts>, config: &PodcastConfig) {
     let opening: Vec<_> = podcasts.folders().cloned().map(|f| tokio::spawn(open(f))).collect();
     tokio::spawn(server::serve(podcasts.clone(), config.port));
-    if let Some(days) = config.retention_days {
-        let podcasts = podcasts.clone();
-        tokio::spawn(async move {
-            for folder in opening {
-                let _ = folder.await;
-            }
-            clean_up_hourly(podcasts, days).await;
-        });
-    }
+    let (podcasts, days) = (podcasts.clone(), config.retention_days);
+    tokio::spawn(async move {
+        for folder in opening {
+            let _ = folder.await;
+        }
+        clean_up_hourly(podcasts, days).await;
+    });
 }
 
 async fn open(folder: Arc<Folder>) {
@@ -92,12 +90,19 @@ async fn open(folder: Arc<Folder>) {
     }
 }
 
-async fn clean_up_hourly(podcasts: Arc<Podcasts>, days: u32) {
+/// Forget episodes someone deleted by hand and, if `days` is set, delete those
+/// older than that.
+async fn clean_up_hourly(podcasts: Arc<Podcasts>, days: Option<u32>) {
     let mut hourly = tokio::time::interval(Duration::from_secs(3600));
     loop {
         hourly.tick().await;
-        let cutoff = chrono::Utc::now() - chrono::Duration::days(days.into());
         for folder in podcasts.folders() {
+            if let Err(e) = folder.tidy().await {
+                error!("Podcast clean-up failed in {}: {e}", folder.dir().display());
+                continue;
+            }
+            let Some(days) = days else { continue };
+            let cutoff = chrono::Utc::now() - chrono::Duration::days(days.into());
             match folder.prune(cutoff).await {
                 Ok(removed) => {
                     for e in removed {

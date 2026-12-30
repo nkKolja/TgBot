@@ -84,13 +84,16 @@ impl Folder {
         self.dir.file_name().unwrap_or_default().to_string_lossy().into_owned()
     }
 
-    /// Create what is missing and rewrite the feed, which picks up a changed
-    /// PODCAST_BASE_URL.
+    /// Create what is missing, forget episodes whose files are gone, and rewrite
+    /// the feed, which picks up a changed PODCAST_BASE_URL.
     pub async fn refresh(&self) -> Result<(), BoxError> {
         let _guard = self.lock().await?;
         let result = async {
             std::fs::create_dir_all(&self.dir)?;
-            let episodes = self.load()?;
+            let mut episodes = self.load()?;
+            if self.forget_missing(&mut episodes)? {
+                self.save(&episodes)?;
+            }
             self.write_feed(&episodes).await
         }
         .await;
@@ -216,6 +219,50 @@ impl Folder {
             Some(e) if removed.is_empty() => Err(e.into()),
             _ => Ok(removed),
         }
+    }
+
+    /// Bring the index and feed in line with what someone deleted in Finder or
+    /// Plex. Writes nothing when there is nothing to do.
+    pub async fn tidy(&self) -> Result<(), BoxError> {
+        let _guard = self.lock().await?;
+        let mut episodes = self.load()?;
+        if self.forget_missing(&mut episodes)? {
+            self.save(&episodes)?;
+            self.write_feed(&episodes).await?;
+        }
+        Ok(())
+    }
+
+    /// Drop episodes whose audio is gone, along with a cover left behind, and
+    /// covers that are gone. Returns whether anything changed.
+    fn forget_missing(&self, episodes: &mut Vec<Episode>) -> Result<bool, BoxError> {
+        // Only a clear "no such file" counts, not a disk that fails to answer.
+        let gone = |name: &str| {
+            std::fs::symlink_metadata(self.dir.join(name))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        };
+        let (missing, mut kept): (Vec<Episode>, Vec<Episode>) =
+            episodes.drain(..).partition(|e| gone(&e.audio_file));
+        let mut changed = !missing.is_empty();
+        for episode in &mut kept {
+            if episode.cover_file.as_deref().is_some_and(gone) {
+                episode.cover_file = None;
+                changed = true;
+            }
+        }
+        *episodes = kept;
+        // When the disk is unplugged half-way, everything looks deleted. The
+        // index was there a moment ago, so it tells the two apart.
+        if changed && gone(INDEX_FILE) {
+            return Err(format!("{} went away", self.dir.display()).into());
+        }
+        for episode in &missing {
+            info!("Forgetting \"{}\", its file was deleted", episode.title);
+            if let Err(e) = self.delete_files(episode) {
+                warn!("Could not delete the cover of \"{}\": {e}", episode.title);
+            }
+        }
+        Ok(changed)
     }
 
     fn delete_files(&self, episode: &Episode) -> std::io::Result<()> {
@@ -416,6 +463,57 @@ pub mod tests {
         assert_eq!(folder.episodes().unwrap().len(), 2);
         let xml = std::fs::read_to_string(folder.feed_path()).unwrap();
         assert!(!xml.contains("youtube:old") && xml.contains("youtube:edge"));
+    }
+
+    #[tokio::test]
+    async fn episodes_deleted_by_hand_are_forgotten() {
+        let dir = TempDir::new().unwrap();
+        let folder = Folder::new(dir.path().to_path_buf(), "https://h.ts.net");
+        folder.refresh().await.unwrap();
+        for (id, day) in [("a", 0), ("b", 1), ("c", 2)] {
+            add(&folder, episode(id, day)).await;
+        }
+        let (a, b) = (episode("a", 0), episode("b", 1));
+        let index = || std::fs::metadata(dir.path().join(INDEX_FILE)).unwrap().modified().unwrap();
+
+        // Nothing deleted, nothing written.
+        let before = index();
+        folder.tidy().await.unwrap();
+        assert_eq!(index(), before);
+
+        // The audio of one, the cover of another.
+        std::fs::remove_file(dir.path().join(&a.audio_file)).unwrap();
+        std::fs::remove_file(dir.path().join(b.cover_file.as_ref().unwrap())).unwrap();
+        folder.tidy().await.unwrap();
+        let left = folder.episodes().unwrap();
+        assert_eq!(left.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["c", "b"]);
+        assert_eq!((left[0].cover_file.is_some(), left[1].cover_file.is_some()), (true, false));
+        assert!(!dir.path().join(a.cover_file.as_ref().unwrap()).exists());
+        let xml = std::fs::read_to_string(folder.feed_path()).unwrap();
+        assert_eq!(xml.matches("<item>").count(), 2);
+
+        // So the link can be added again.
+        assert!(folder.find(&a.extractor, &a.id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unplugged_disk_forgets_nothing() {
+        let root = TempDir::new().unwrap();
+        let (dir, away) = (root.path().join("Kolja"), root.path().join("away"));
+        let folder = Folder::new(dir.clone(), "https://h.ts.net");
+        folder.refresh().await.unwrap();
+        add(&folder, episode("a", 0)).await;
+
+        // Gone between reading the index and looking for the files...
+        let mut episodes = folder.episodes().unwrap();
+        std::fs::rename(&dir, &away).unwrap();
+        assert!(folder.forget_missing(&mut episodes).is_err());
+        // ...or before either.
+        assert!(folder.tidy().await.is_err());
+
+        std::fs::rename(&away, &dir).unwrap();
+        folder.tidy().await.unwrap();
+        assert_eq!(folder.episodes().unwrap().len(), 1);
     }
 
     #[tokio::test]
