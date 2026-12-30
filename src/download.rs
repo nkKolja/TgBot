@@ -399,20 +399,15 @@ pub(crate) fn named_for_sending(path: &Path, dir: &Path, title: &str) -> PathBuf
 
 /// Audio quieter than this gets the loudness fallback. Normal streaming audio
 /// sits around -14 to -18 LUFS; badly mastered uploads can be -29 or lower.
-const QUIET_LUFS: f64 = -24.0;
-/// Level the fallback boosts quiet audio to.
-const TARGET_LUFS: f64 = -16.0;
+const QUIET_LUFS: f64 = -20.0;
+/// The usual level for podcasts and speech.
+pub(crate) const TARGET_LUFS: f64 = -16.0;
 
 /// YouTube's "stable volume" (DRC) audio streams, which yt-dlp names
 /// `<itag>-drc`. They are compressed and much louder than the original track.
-/// `budget_mb` is the largest file wanted, if there is a limit.
-fn drc_audio_format(budget_mb: Option<u64>) -> String {
+fn drc_audio_format(budget_mb: u64) -> String {
     let mut alts = Vec::new();
     for base in ["ba[format_id$=-drc][language_preference>=10]", "ba[format_id$=-drc]"] {
-        let Some(budget_mb) = budget_mb else {
-            alts.push(format!("{base}[ext=m4a]"));
-            continue;
-        };
         for size in ["filesize", "filesize_approx"] {
             alts.push(format!("{base}[ext=m4a][{size}<{budget_mb}M]"));
         }
@@ -442,42 +437,61 @@ pub(crate) fn aac_encoder(config: &Config) -> &'static str {
     })
 }
 
-/// Integrated loudness (EBU R128) of up to 10 minutes of the file, skipping the
-/// first minute of longer files (intros are often music or silence). Decode
-/// only, so it takes about a second.
+/// EBU R128 loudness of an audio file.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Loudness {
+    pub lufs: f64,
+    /// How far quiet and loud passages are apart, in LU.
+    pub range: f64,
+}
+
+/// Loudness of up to 10 minutes of the file, skipping the first minute of
+/// longer files (intros are often music or silence). Decode only, so it takes
+/// about a second.
 async fn sample_loudness(src: &Path, config: &Config) -> Option<f64> {
     let duration = media_duration(&config.ffprobe_bin, src).await.unwrap_or(0.0);
+    let start = if duration > 180.0 { "60" } else { "0" };
+    let part = ["-ss", start, "-t", "600"];
+    ebur128(src, &part, "ebur128", Duration::from_secs(60), config).await.map(|l| l.lufs)
+}
+
+/// Loudness of the whole file as it is after `filter`, if there is one.
+pub(crate) async fn measure_loudness(src: &Path, filter: Option<&str>, config: &Config) -> Option<Loudness> {
+    let filter = filter.map_or("ebur128".to_string(), |f| format!("{f},ebur128"));
+    ebur128(src, &[], &filter, config.encode_timeout, config).await
+}
+
+async fn ebur128(
+    src: &Path,
+    part: &[&str],
+    filter: &str,
+    timeout: Duration,
+    config: &Config,
+) -> Option<Loudness> {
     let mut cmd = AsyncCommand::new(&config.ffmpeg_bin);
-    cmd.args(["-nostdin", "-hide_banner", "-nostats"]);
-    if duration > 180.0 {
-        cmd.args(["-ss", "60"]);
-    }
-    cmd.args(["-t", "600", "-i"])
+    cmd.args(["-nostdin", "-hide_banner", "-nostats"])
+        .args(part)
+        .arg("-i")
         .arg(src)
-        .args(["-vn", "-af", "ebur128", "-f", "null", "-"])
+        .args(["-vn", "-af", filter, "-f", "null", "-"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(60), cmd.spawn().ok()?.wait_with_output())
-        .await
-        .ok()?
-        .ok()?;
+    let out = tokio::time::timeout(timeout, cmd.spawn().ok()?.wait_with_output()).await.ok()?.ok()?;
     if !out.status.success() {
         return None;
     }
-    // The summary comes last; its first "I:" line is the integrated loudness.
+    // The summary comes last; its first "I:" and "LRA:" lines are the ones for
+    // the whole measurement.
     let stderr = String::from_utf8_lossy(&out.stderr);
     let summary = &stderr[stderr.rfind("Summary:")?..];
-    let lufs: f64 = summary
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("I:"))?
-        .trim()
-        .trim_end_matches("LUFS")
-        .trim()
-        .parse()
-        .ok()?;
+    let value = |name: &str| -> Option<f64> {
+        let line = summary.lines().find_map(|l| l.trim().strip_prefix(name))?;
+        line.split_whitespace().next()?.parse().ok()
+    };
+    let (lufs, range) = (value("I:")?, value("LRA:")?);
     // -70 is what ebur128 reports for silence.
-    (lufs > -60.0).then_some(lufs)
+    (lufs > -60.0).then_some(Loudness { lufs, range })
 }
 
 /// Gain plus a peak limiter at about -1.5 dBFS so the boost does not clip.
@@ -1187,7 +1201,7 @@ async fn audio_via_ytdlp(
         }
     };
 
-    let budget_mb = Some(human_mb(upload_budget(config)));
+    let budget_mb = human_mb(upload_budget(config));
     let (audio, boost_db) =
         quiet_fallback(named_path, url, title, tmp.path(), budget_mb, config, deadline).await;
     deliver_audio(bot, target, &audio, title, tmp.path(), boost_db, config).await?;
@@ -1199,12 +1213,12 @@ async fn audio_via_ytdlp(
 /// DRC stream (a second quick download, no encoding). If there is none that
 /// fits `budget_mb`, or the audio is still quiet, return the gain the encode
 /// should apply.
-pub(crate) async fn quiet_fallback(
+async fn quiet_fallback(
     path: PathBuf,
     url: &str,
     title: &str,
     dir: &Path,
-    budget_mb: Option<u64>,
+    budget_mb: u64,
     config: &Config,
     deadline: Deadline,
 ) -> (PathBuf, Option<f64>) {
@@ -1256,7 +1270,7 @@ async fn download_drc(
     url: &str,
     title: &str,
     dir: &Path,
-    budget_mb: Option<u64>,
+    budget_mb: u64,
     config: &Config,
     deadline: Deadline,
 ) -> Option<PathBuf> {
@@ -1650,17 +1664,13 @@ mod drc_format {
     use super::*;
 
     #[test]
-    fn size_filter_is_only_there_with_a_budget() {
+    fn original_language_comes_first() {
         assert_eq!(
-            drc_audio_format(Some(49)),
+            drc_audio_format(49),
             "ba[format_id$=-drc][language_preference>=10][ext=m4a][filesize<49M]/\
              ba[format_id$=-drc][language_preference>=10][ext=m4a][filesize_approx<49M]/\
              ba[format_id$=-drc][ext=m4a][filesize<49M]/\
              ba[format_id$=-drc][ext=m4a][filesize_approx<49M]"
-        );
-        assert_eq!(
-            drc_audio_format(None),
-            "ba[format_id$=-drc][language_preference>=10][ext=m4a]/ba[format_id$=-drc][ext=m4a]"
         );
     }
 }
