@@ -437,9 +437,13 @@ another. Only links count: a video file sent to the bot is converted as usual,
 not added to the feed. In groups the bot behaves for podcast users as it does
 for everyone.
 
-AAC audio is kept as it is; other formats are encoded once, at up to 160 kbps.
+All episodes are brought to the same loudness (-16 LUFS, usual for podcasts), and
+if some speakers are much quieter than others, that is evened out too. AAC audio
+already at that level is kept as it is; everything else is encoded once, at up to
+160 kbps.
 Files are never shrunk or split. Do not edit `episodes.json`, `feed.xml` or
-`.feed-secret` while the bot is running.
+`.feed-secret` while the bot is running. Deleting episode files yourself, in
+Finder or Plex, is fine: the bot drops them from its list and feed within an hour.
 
 After you take someone out of `PODCAST_USERS`, their Telegram menu may still list
 the podcast commands, which then do nothing.

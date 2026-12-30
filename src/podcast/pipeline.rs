@@ -12,8 +12,8 @@ use tracing::{info, warn};
 use super::store::{Episode, Folder};
 use crate::config::{Config, PodcastConfig};
 use crate::download::{
-    aac_encoder, boost_filter, file_size, quiet_fallback, run_ffmpeg, run_ytdlp, safe_stem,
-    stream_codec, BoxError, Deadline,
+    aac_encoder, boost_filter, file_size, measure_loudness, run_ffmpeg, run_ytdlp, safe_stem,
+    stream_codec, BoxError, Deadline, TARGET_LUFS,
 };
 use crate::helpers::{find_prefixed_file, media_duration};
 
@@ -104,10 +104,9 @@ pub async fn make_episode(
 
     let (info, audio) = download(url, tmp.path(), config, deadline).await?;
     let page = info.webpage_url.as_deref().unwrap_or(url);
-    // No size budget: nothing here is uploaded to Telegram.
-    let (audio, boost_db) = quiet_fallback(audio, page, "", tmp.path(), None, config, deadline).await;
+    let level = level_filter(&audio, config).await;
     let cover = square_cover(tmp.path(), config).await;
-    let finished = finish_audio(&audio, cover.as_deref(), &info, boost_db, tmp.path(), config).await?;
+    let finished = finish_audio(&audio, cover.as_deref(), &info, level.as_deref(), tmp.path(), config).await?;
 
     let added_at = Utc::now();
     let stem = episode_stem(added_at, info.title(), &info.id);
@@ -204,13 +203,51 @@ async fn square_cover(dir: &Path, config: &Config) -> Option<PathBuf> {
     }
 }
 
+/// Audio this close to TARGET_LUFS is left alone.
+const LEVEL_TOLERANCE: f64 = 1.0;
+/// With quiet and loud passages further apart than this, someone is hard to
+/// hear at a volume that suits the others.
+const MAX_RANGE: f64 = 8.0;
+
+/// The filter that brings an episode to TARGET_LUFS, so that all of them play
+/// equally loud, or `None` if it already does. Very uneven audio is evened out
+/// first, with a slow and gentle compressor.
+async fn level_filter(src: &Path, config: &Config) -> Option<String> {
+    let Some(before) = measure_loudness(src, None, config).await else {
+        warn!("Could not measure the loudness, leaving it as it is");
+        return None;
+    };
+    let mut lufs = before.lufs;
+    let mut compressor = None;
+    if before.range > MAX_RANGE {
+        // Low enough to act on all but the quietest passages.
+        let threshold = (before.lufs - 8.0).clamp(-59.0, 0.0);
+        let filter = format!("acompressor=threshold={threshold:.1}dB:ratio=2:attack=50:release=1000:knee=6");
+        if let Some(after) = measure_loudness(src, Some(&filter), config).await {
+            lufs = after.lufs;
+            compressor = Some(filter);
+        }
+    }
+    let gain = TARGET_LUFS - lufs;
+    info!(
+        "Episode is at {:.1} LUFS, range {:.1}{}: changing it by {gain:.1} dB",
+        before.lufs,
+        before.range,
+        if compressor.is_some() { ", evened out" } else { "" },
+    );
+    match compressor {
+        Some(compressor) => Some(format!("{compressor},{}", boost_filter(gain))),
+        None => (gain.abs() > LEVEL_TOLERANCE).then(|| boost_filter(gain)),
+    }
+}
+
 /// Tagged M4A with cover and chapters. AAC is copied; only another codec or a
-/// loudness boost costs an encode, and then exactly one.
+/// change of level costs an encode, and then exactly one.
 async fn finish_audio(
     src: &Path,
     cover: Option<&Path>,
     info: &Info,
-    boost_db: Option<f64>,
+    level: Option<&str>,
     dir: &Path,
     config: &Config,
 ) -> Result<PathBuf, BoxError> {
@@ -226,13 +263,13 @@ async fn finish_audio(
     if cover.is_some() {
         args.extend(["-map", "2:v:0", "-c:v", "copy", "-disposition:v:0", "attached_pic"].map(Into::into));
     }
-    if is_aac && boost_db.is_none() {
+    if is_aac && level.is_none() {
         args.extend(["-c:a", "copy"].map(Into::into));
     } else {
         let kbps = source_kbps(src, info, config).await.clamp(64, 160);
         info!("Encoding podcast audio to {kbps}k AAC");
-        if let Some(gain) = boost_db {
-            args.extend(["-af".into(), boost_filter(gain).into()]);
+        if let Some(level) = level {
+            args.extend(["-af".into(), level.into()]);
         }
         args.extend(["-c:a".into(), aac_encoder(config).into(), "-b:a".into(), format!("{kbps}k").into()]);
     }
@@ -389,7 +426,7 @@ mod tests {
 
         for (name, codec, boost) in [
             ("copy.m4a", "aac", None),
-            ("boost.m4a", "aac", Some(6.0)),
+            ("boost.m4a", "aac", Some("volume=6dB")),
             ("opus.webm", "libopus", None),
         ] {
             let src = tmp.path().join(name);
@@ -417,5 +454,35 @@ mod tests {
         let bare = Info { chapters: None, ..info() };
         let out = finish_audio(&tmp.path().join("copy.m4a"), None, &bare, None, tmp.path(), &config).await.unwrap();
         assert_eq!(probe(&out)["streams"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ffmpeg"]
+    async fn episodes_end_up_equally_loud() {
+        let config = Config::from_env();
+        let tmp = TempDir::new().unwrap();
+        // Quiet, loud, and two people of whom one can hardly be heard.
+        for (name, volume) in [
+            ("quiet.m4a", "0.03"),
+            ("loud.m4a", "1"),
+            ("uneven.m4a", "if(lt(mod(t,20),10),0.03,0.4)"),
+        ] {
+            let src = tmp.path().join(name);
+            let filter = format!("volume='{volume}':eval=frame");
+            // The sine source is at 1/8 of full scale.
+            ffmpeg(&["-f", "lavfi", "-i", "sine=duration=80", "-af", &format!("volume=8,{filter}"), "-c:a", "aac"], &src);
+            let before = measure_loudness(&src, None, &config).await.unwrap();
+            let level = level_filter(&src, &config).await.expect("needs levelling");
+            let out = finish_audio(&src, None, &info(), Some(&level), tmp.path(), &config).await.unwrap();
+            let after = measure_loudness(&out, None, &config).await.unwrap();
+            assert!((after.lufs - TARGET_LUFS).abs() < 1.0, "{name}: {before:?} -> {after:?}");
+            if name == "uneven.m4a" {
+                assert!(before.range > MAX_RANGE && after.range < before.range - 4.0, "{before:?} -> {after:?}");
+            }
+            // Once levelled, an episode is left alone.
+            if name != "uneven.m4a" {
+                assert_eq!(level_filter(&out, &config).await, None, "{name}");
+            }
+        }
     }
 }
