@@ -203,13 +203,9 @@ pub async fn handle_message(
         let mode = match podcast::bot::link_action(podcast::bot::allowed(&msg, &podcasts), sticky) {
             LinkAction::Send(mode) => mode,
             LinkAction::Offer => {
-                let link = shrink_link(&bot, &msg, &url).await;
-                if is_long(&url, &config).await {
-                    return podcast::bot::offer(&bot, &msg, link, &url).await;
-                }
-                // Short, so not worth a question: video, as for everyone.
-                let mode = Mode::default();
-                return process_link(&bot, &msg, url, mode, LongVideo::Download, &pending, &config).await;
+                let question = podcast::bot::offer(&bot, &msg, &url).await?;
+                podcast::bot::pick_video_unless_chosen(bot, msg, url, question, pending, config);
+                return Ok(());
             }
             LinkAction::Podcast => {
                 let link = shrink_link(&bot, &msg, &url).await;
@@ -247,7 +243,7 @@ pub async fn handle_message(
 
 /// Whether a link is to something longer than LONG_VIDEO_SECS. What cannot be
 /// measured, such as a photo post, counts as short.
-async fn is_long(url: &str, config: &Config) -> bool {
+pub(crate) async fn is_long(url: &str, config: &Config) -> bool {
     !prefers_gallery(url)
         && get_video_duration(url, config).await.is_some_and(|secs| secs > config.long_video_secs)
 }
