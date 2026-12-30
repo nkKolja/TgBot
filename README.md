@@ -2,7 +2,7 @@
 
 Telegram bot that downloads videos, audio and photos from links and sends them back in the chat, and turns video files sent to it (WebM and the like) into videos Telegram plays.
 
-Supported platforms: YouTube, Facebook, Instagram, TikTok, Twitter/X, Reddit, LinkedIn, Twitch clips, Vimeo, SoundCloud and Pinterest. Mirror links people paste for nicer previews (fxtwitter, vxtwitter, fixupx, ddinstagram, vxtiktok, rxddit) work too. yt-dlp supports 1800+ more sites, which can be enabled in `SUPPORTED_DOMAINS` (`src/helpers.rs`).
+Supported platforms: YouTube, Facebook, Instagram, TikTok, Twitter/X, Reddit, LinkedIn, Twitch clips, Vimeo, Rumble, SoundCloud and Pinterest. Mirror links people paste for nicer previews (fxtwitter, vxtwitter, fixupx, ddinstagram, vxtiktok, rxddit) work too. yt-dlp supports 1800+ more sites, which can be enabled in `SUPPORTED_DOMAINS` (`src/helpers.rs`).
 
 ## Requirements
 
@@ -421,11 +421,13 @@ Send the bot `/feed` and add the address it replies with:
 
 For podcast users, in a private chat with the bot:
 
-- A link is replaced by a small message without the preview. Anything up to
-  `LONG_VIDEO_SECS` (5 minutes) then comes back as a video right away; longer
-  ones get buttons: video, audio or podcast.
+- A link is replaced by a small message with buttons under it: video, audio or
+  podcast. If nobody taps one within 10 seconds, anything up to `LONG_VIDEO_SECS`
+  (5 minutes) is sent as a video. For longer ones the buttons stay.
 - `/podcast` sends every following link straight to the feed. `/video` and
   `/audio` switch to those modes, and `/start` brings the buttons back.
+- The "✅ Додато" message of a finished episode has a 🗑 button that deletes the
+  episode, its files and the message: tap it once you have listened to it.
 - `/feed` shows the feed address, `/remove` deletes one of the 10 newest episodes.
 
 The bot reacts to the link with 👀 while it works and 👎 if it fails (Telegram

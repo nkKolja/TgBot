@@ -3,6 +3,7 @@
 //! buttons and the feed URL would be on display for everyone.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use teloxide::prelude::*;
 use teloxide::types::{
@@ -18,7 +19,7 @@ use super::store::Folder;
 use super::Podcasts;
 use crate::config::Config;
 use crate::handlers::{
-    find_link, no_preview, post_small_link, process_link, sender_id, LongVideo,
+    find_link, is_long, no_preview, post_small_link, process_link, sender_id, LongVideo,
 };
 use crate::helpers::user_facing_error;
 use crate::types::{Cmd, Mode, PendingDownloads, PodcastCmd, UserModes};
@@ -29,8 +30,13 @@ const PICK_PODCAST: &str = "pod_podcast";
 /// Followed by the time the episode was added; ids can exceed the 64 bytes
 /// Telegram allows here.
 const REMOVE: &str = "pod_rm:";
+/// The same, from the button under a finished episode's message.
+const LISTENED: &str = "pod_done:";
 
 const REMOVE_CHOICES: usize = 10;
+
+/// How long the buttons wait for a tap before a short link is sent as video.
+const PICK_AFTER: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(10) };
 
 // Bots may only react with emoji from Telegram's fixed list, which has neither
 // ⏳ nor ❌. These are the closest ones on it.
@@ -91,36 +97,56 @@ pub async fn welcome(bot: &Bot, chat: ChatId) -> ResponseResult<()> {
     bot.send_message(
         chat,
         format!(
-            "Ђе с' {}. Пошаљи линк. Кратак видео шаљем одмах, а за дужи бираш: видео, аудио или подкаст.\n\
+            "Ђе с' {}. Пошаљи линк па изабери: видео, аудио или подкаст. Ако не изабереш, кратак видео шаљем сам после {} секунди.\n\
              /video - видео мод\n\
              /audio - аудио мод\n\
              /podcast - подкаст мод\n\
              /feed - линк твог фида\n\
              /remove - обриши епизоду\n\
-             /start - поново питај за дуже видее",
-            crate::helpers::random_greeting()
+             /start - поново питај за сваки линк",
+            crate::helpers::random_greeting(),
+            PICK_AFTER.as_secs()
         ),
     )
     .await?;
     Ok(())
 }
 
-/// Ask what to do with the link in `msg`, with buttons under the small message
-/// that took its place (`link`), or under a new one if `msg` was kept. The link
-/// is in the message itself, which is how the button press finds it again, even
-/// after a restart.
-pub async fn offer(bot: &Bot, msg: &Message, link: MessageId, url: &str) -> ResponseResult<()> {
+/// Ask what to do with the link in `msg`: a small message with the link and
+/// buttons under it takes its place. The link is in the message itself, which
+/// is how the button press finds it again, even after a restart.
+pub async fn offer(bot: &Bot, msg: &Message, url: &str) -> ResponseResult<MessageId> {
     let buttons = InlineKeyboardMarkup::new([[
         InlineKeyboardButton::callback("🎬 Видео", PICK_VIDEO),
         InlineKeyboardButton::callback("🎵 Аудио", PICK_AUDIO),
         InlineKeyboardButton::callback("🎙 Подкаст", PICK_PODCAST),
     ]]);
-    if link == msg.id {
-        post_small_link(bot, msg, url, Some(buttons)).await?;
-    } else {
-        bot.edit_message_reply_markup(msg.chat.id, link).reply_markup(buttons).await?;
-    }
-    Ok(())
+    Ok(post_small_link(bot, msg, url, Some(buttons)).await?.id)
+}
+
+/// Send a short link as video when nobody has tapped a button of `question`
+/// for a while. For a long one the buttons stay until someone does.
+pub fn pick_video_unless_chosen(
+    bot: Bot,
+    msg: Message,
+    url: String,
+    question: MessageId,
+    pending: PendingDownloads,
+    config: Arc<Config>,
+) {
+    tokio::spawn(async move {
+        let ((), long) = tokio::join!(tokio::time::sleep(PICK_AFTER), is_long(&url, &config));
+        // Whoever takes the buttons away decides. This fails when a tap already
+        // did, or when the message is gone because its episode is finished.
+        if long || bot.edit_message_reply_markup(msg.chat.id, question).await.is_err() {
+            return;
+        }
+        let result =
+            process_link(&bot, &msg, url, Mode::Video, LongVideo::Download, &pending, &config).await;
+        if let Err(e) = result {
+            error!("Could not report on a link: {e}");
+        }
+    });
 }
 
 pub async fn handle_command(
@@ -198,6 +224,21 @@ pub async fn handle_callback(
         bot.answer_callback_query(q.id.clone()).text("Линк је истекао, пошаљи поново.").await?;
         return Ok(());
     };
+
+    if let Some(added_ms) = data.strip_prefix(LISTENED) {
+        bot.answer_callback_query(q.id.clone()).await?;
+        let gone = match folder.remove(added_ms.parse().unwrap_or(-1)).await {
+            Ok(Some(e)) => format!("🗑 Обрисано: {}", e.title),
+            Ok(None) => "Та епизода је већ обрисана.".to_string(),
+            // The button stays, to try again.
+            Err(e) => return report(&bot, buttons.chat.id, &e.to_string()).await,
+        };
+        // Messages older than two days cannot be deleted, only edited.
+        if bot.delete_message(buttons.chat.id, buttons.id).await.is_err() {
+            bot.edit_message_text(buttons.chat.id, buttons.id, gone).await?;
+        }
+        return Ok(());
+    }
 
     if let Some(added_ms) = data.strip_prefix(REMOVE) {
         bot.answer_callback_query(q.id.clone()).await?;
@@ -282,7 +323,11 @@ async fn job(
             if let Err(e) = bot.delete_message(chat, link).await {
                 warn!("Could not delete the link message: {e}");
             }
+            let listened = format!("{LISTENED}{}", e.added_at.timestamp_millis());
             bot.send_message(chat, format!("✅ Додато: {} ({})", e.title, hms(e.duration_secs)))
+                .reply_markup(InlineKeyboardMarkup::new([[
+                    InlineKeyboardButton::callback("🗑 Обриши", listened),
+                ]]))
                 .await?;
         }
         Ok(Outcome::Exists(e)) => {
@@ -377,7 +422,15 @@ mod tests {
                     "/{token}/{method}",
                     axum::routing::post(
                         |State(calls): State<Calls>, Path((_, method)): Path<(String, String)>, body: String| async move {
-                            let body = serde_json::from_str(&body).unwrap_or(Value::Null);
+                            let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                            // As on Telegram, buttons can be taken away only once.
+                            if method == "EditMessageReplyMarkup" {
+                                let gone = |(m, b): &(String, Value)| *m == method && b["message_id"] == body["message_id"];
+                                if calls.lock().unwrap().iter().any(gone) {
+                                    return axum::Json(json!({"ok": false, "error_code": 400,
+                                        "description": "Bad Request: message is not modified"}));
+                                }
+                            }
                             let result = if method.starts_with("Send") || method.starts_with("EditMessage") {
                                 let mut sent = message(MEMBER, "private", "");
                                 sent["message_id"] = json!(8);
@@ -512,7 +565,8 @@ mod tests {
         // Answered like any button the bot does not know: without a word.
         let unknown = chat.tap(STRANGER, "nonsense").await;
         assert_eq!(unknown, vec![("AnswerCallbackQuery".to_string(), json!({"callback_query_id": "1"}))]);
-        for data in [PICK_PODCAST, PICK_VIDEO, PICK_AUDIO, &remove] {
+        let listened = remove.replace(REMOVE, LISTENED);
+        for data in [PICK_PODCAST, PICK_VIDEO, PICK_AUDIO, &remove, &listened] {
             assert_eq!(chat.tap(STRANGER, data).await, unknown, "{data}");
         }
         assert_eq!(folder.episodes().unwrap().len(), 1);
@@ -523,12 +577,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_listened_episode_goes_with_its_message() {
+        let dir = TempDir::new().unwrap();
+        let podcasts = podcasts(dir.path(), &[(MEMBER, "Kolja")]);
+        let folder = podcasts.folder(UserId(MEMBER)).unwrap().clone();
+        folder.refresh().await.unwrap();
+        add(&folder, episode("a", 0)).await;
+        add(&folder, episode("b", 1)).await;
+        let chat = Chat::new(podcasts).await;
+
+        let button = format!("{LISTENED}{}", episode("a", 0).added_at.timestamp_millis());
+        // Twice: a second tap finds nothing left and does no harm.
+        for _ in 0..2 {
+            let calls = chat.tap(MEMBER, &button).await;
+            assert_eq!(steps(&calls), ["AnswerCallbackQuery", "DeleteMessage"]);
+            let left: Vec<String> = folder.episodes().unwrap().into_iter().map(|e| e.id).collect();
+            assert_eq!(left, ["b"]);
+        }
+    }
+
+    #[tokio::test]
     async fn members_get_buttons_commands_and_their_feed() {
         let dir = TempDir::new().unwrap();
         let chat = Chat::with_videos_of(301, podcasts(dir.path(), &[(MEMBER, "Kolja")])).await;
 
         let calls = chat.text(MEMBER, LINK).await;
-        assert_eq!(calls.last().unwrap().1["reply_markup"]["inline_keyboard"][0][2]["callback_data"], PICK_PODCAST);
+        assert_eq!(calls[0].1["reply_markup"]["inline_keyboard"][0][2]["callback_data"], PICK_PODCAST);
 
         let calls = chat.text(MEMBER, "/feed").await;
         let folder = chat.podcasts.folder(UserId(MEMBER)).unwrap();
@@ -580,7 +654,7 @@ mod tests {
         // With buttons for a podcast user, without for anyone else; the last
         // message is the failure report, since downloads fail here.
         let offer = chat.text(MEMBER, LINK).await;
-        assert_eq!(steps(&offer), ["SendMessage", "DeleteMessage", "EditMessageReplyMarkup"]);
+        assert_eq!(steps(&offer), ["SendMessage", "DeleteMessage"]);
         let plain = chat.text(STRANGER, LINK).await;
         assert_eq!(steps(&plain), ["SendMessage", "DeleteMessage", "SendMessage"]);
         let command = chat.text(STRANGER, &format!("/audio {LINK}")).await;
@@ -602,25 +676,62 @@ mod tests {
         assert_eq!(steps(&calls), ["AnswerCallbackQuery", "EditMessageReplyMarkup", "SendMessage"]);
     }
 
+    /// Everything that happens from sending `LINK` until well after PICK_AFTER,
+    /// with `tap` pressed meanwhile.
+    async fn wait_for_pick(chat: &Chat, tap: Option<&str>) -> Vec<(String, Value)> {
+        let mut calls = chat.text(MEMBER, LINK).await;
+        assert_eq!(steps(&calls), ["SendMessage", "DeleteMessage"]);
+        assert_eq!(calls[0].1["reply_markup"]["inline_keyboard"][0][2]["callback_data"], PICK_PODCAST);
+        chat.calls.lock().unwrap().clear();
+        if let Some(data) = tap {
+            let mut question = message(MEMBER, "private", LINK);
+            question["message_id"] = json!(8);
+            let update: Update = serde_json::from_str(
+                &json!({"update_id": 1, "callback_query": {
+                    "id": "1", "chat_instance": "1", "data": data, "message": question,
+                    "from": {"id": MEMBER, "is_bot": false, "first_name": "u"},
+                }})
+                .to_string(),
+            )
+            .unwrap();
+            let teloxide::types::UpdateKind::CallbackQuery(q) = update.kind else { panic!() };
+            handle_callback(chat.bot.clone(), q, Arc::default(), chat.podcasts.clone(), chat.config.clone())
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(PICK_AFTER * 4).await;
+        calls = std::mem::take(&mut chat.calls.lock().unwrap());
+        calls
+    }
+
     #[tokio::test]
-    async fn short_videos_come_without_a_question() {
+    async fn a_short_video_is_picked_when_nobody_taps() {
         let dir = TempDir::new().unwrap();
-        // Up to LONG_VIDEO_SECS, or of unknown length: straight to the
-        // download, which fails here and is reported.
-        for chat in [
-            Chat::with_videos_of(300, podcasts(dir.path(), &[(MEMBER, "Kolja")])).await,
-            Chat::new(podcasts(dir.path(), &[(MEMBER, "Kolja")])).await,
-        ] {
-            let calls = chat.text(MEMBER, LINK).await;
-            assert_eq!(steps(&calls), ["SendMessage", "DeleteMessage", "SendMessage"]);
-            assert!(!format!("{calls:?}").contains("inline_keyboard"), "{calls:?}");
-            // It is no mode: the next long video still gets the buttons.
+        let podcasts = podcasts(dir.path(), &[(MEMBER, "Kolja")]);
+        // Up to LONG_VIDEO_SECS, or of unknown length. The last message is the
+        // failure report, since downloads fail here.
+        for chat in [Chat::with_videos_of(300, podcasts.clone()).await, Chat::new(podcasts.clone()).await] {
+            let calls = wait_for_pick(&chat, None).await;
+            assert_eq!(steps(&calls), ["EditMessageReplyMarkup", "SendMessage"]);
+            // It is no mode: the next link gets the buttons again.
             assert!(chat.modes.is_empty());
         }
+        // A long one keeps its buttons.
+        let chat = Chat::with_videos_of(301, podcasts).await;
+        assert_eq!(wait_for_pick(&chat, None).await, vec![]);
+    }
+
+    #[tokio::test]
+    async fn a_tap_beats_the_automatic_pick() {
+        let dir = TempDir::new().unwrap();
+        let chat = Chat::with_videos_of(20, podcasts(dir.path(), &[(MEMBER, "Kolja")])).await;
+        let calls = wait_for_pick(&chat, Some(PICK_AUDIO)).await;
+        // One failure report, so one download.
+        assert_eq!(steps(&calls), ["AnswerCallbackQuery", "EditMessageReplyMarkup", "SendMessage"]);
 
         // Tapping "video" for a long one is the answer, not a new question.
         let chat = Chat::with_videos_of(3000, podcasts(dir.path(), &[(MEMBER, "Kolja")])).await;
-        let calls = chat.tap(MEMBER, PICK_VIDEO).await;
+        let calls = wait_for_pick(&chat, Some(PICK_VIDEO)).await;
         assert!(!format!("{calls:?}").contains("long_continue"), "{calls:?}");
     }
 

@@ -27,6 +27,7 @@ const SUPPORTED_DOMAINS: &[&str] = &[
     "soundcloud.com",
     "pinterest.com",
     "pin.it",
+    "rumble.com",
 ];
 
 /// A board whose thread links are fetched with gallery-dl (see `thread_link`):
@@ -205,6 +206,13 @@ fn is_media_link(host: &str, url: &url::Url) -> bool {
             _ if is("on.soundcloud.com") => !path.is_empty(),
             [_, second] => !LISTINGS.contains(second),
             [_, _, _, ..] => true,
+            _ => false,
+        }
+    } else if is("rumble.com") {
+        // v<id>-<slug>.html, embed/v<id>; not channels (c/, user/) or listings.
+        match path.as_slice() {
+            [page] => page.starts_with('v') && page.len() > 4 && *page != "videos",
+            ["embed", _] => true,
             _ => false,
         }
     } else if is("vimeo.com") {
@@ -780,6 +788,10 @@ mod tests {
             "https://www.twitch.tv/somestreamer/clip/FaintLightGull-abc",
             "https://vimeo.com/123456",
             "https://player.vimeo.com/video/123456",
+            "https://rumble.com/vdmum1-moose-the-dog-helps-girls-dig-a-snow-fort.html",
+            "https://rumble.com/vdmum1-moose.html?e9s=src_v1_ucp",
+            "https://www.rumble.com/vDMUM1",
+            "https://rumble.com/embed/v5pv5f/?pub=4",
             "https://soundcloud.com/artist/track-name",
             "https://on.soundcloud.com/AbCd",
             "https://www.pinterest.com/pin/123456/",
@@ -817,6 +829,10 @@ mod tests {
             "https://soundcloud.com/artist",
             "https://soundcloud.com/artist/tracks",
             "https://vimeo.com/someuser",
+            "https://rumble.com/",
+            "https://rumble.com/videos",
+            "https://rumble.com/c/Rumble",
+            "https://rumble.com/user/someone",
             "https://www.pinterest.com/someone/board/",
         ] {
             assert_eq!(supported_url(url), None, "{url} should be ignored");
